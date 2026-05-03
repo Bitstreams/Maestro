@@ -1,0 +1,1080 @@
+# Maestro — Specification
+
+Design contract for Maestro. Audience: contributors and maintainers. User-facing documentation lives in [`../README.md`](../README.md).
+
+This document is descriptive of current code and normative of intent. Where they disagree, the disagreement is a defect — fix the code or revise the spec, not both at once. §15 lists known disagreements.
+
+---
+
+## 1. Scope
+
+Maestro accepts a YAML experiment definition (§5) and a GraphML topology (§6), brings up containerized BOLT-spec daemons against a regtest bitcoind, drives them through a scheduled sequence of actions (§7), and emits a structured event log plus optional belief snapshots (§12).
+
+In scope: the domain model, both schemas, action semantics, the backend trait contract, and orchestration. Non-goals are enumerated in §14.
+
+---
+
+## 2. Conventions
+
+### 2.1 Units
+
+| Quantity | Unit | Type |
+|---|---|---|
+| Money | millisatoshi | `u64`; `i64` for signed deltas |
+| Time | as specified | `std::time::Duration` |
+| Rate | events per second | `f64` |
+
+Field names do not carry `_msat` suffixes. The unit is documented at the crate level.
+
+### 2.2 Identifiers
+
+User-facing identifiers — node aliases, channel aliases, task names — match `[a-z_][a-z0-9_]*` and must not equal any reserved keyword.
+
+Reserved keywords: `all`, `any`, `none`, `immediately`, `on_completion`.
+
+Shape is validated at every YAML and GraphML read site through a single serde adapter.
+
+Daemon-generated identifiers (CLN's hex `nodeid`, BOLT short-channel-ids, LND's `channel_point`) are not a typed concept above the backend layer. They are confined to `AliasMap` (§9).
+
+### 2.3 Closed sets
+
+`Implementation`, `Close`, `StopMode`, `Comparison`, `Distribution`, `Action`, `NodeTarget`/`ChannelTarget`, `NodePredicate`/`ChannelPredicate`, and `NetworkEvent` are closed Rust enums. Admitting unknown variants at parse time is forbidden; adding a variant is a spec change.
+
+### 2.4 Naming
+
+Engine-layer field names follow BOLT 2 / BOLT 7 vocabulary (minus the unit suffix). YAML field names match. Above `Node.implementation`, the user-facing schema is implementation-agnostic.
+
+### 2.5 YAML style
+
+Block style throughout. Flow-style mappings (`{ key: value }`) appear in no example, fixture, or generated output.
+
+### 2.6 Determinism
+
+All randomness derives from a single `seed: u64` in the experiment file through `SeedRegistry` (§5.7). A complete run is reproducible given the same seed, experiment, topology, and code revision. Wall-clock dependencies (Poisson inter-arrivals) are scheduled in experiment time, not real time, where the action handler controls dispatch.
+
+---
+
+## 3. Architecture
+
+Nine crates, acyclic.
+
+| Crate | Depends on |
+|---|---|
+| `maestro-types` | — |
+| `maestro-container` | — |
+| `maestro-backend` | `maestro-types` |
+| `maestro-experiment` | `maestro-types` |
+| `maestro-graph` | `maestro-types` |
+| `maestro-bitcoind` | `maestro-types`, `maestro-backend`, `maestro-container` |
+| `maestro-cln` | `maestro-types`, `maestro-backend`, `maestro-container` |
+| `maestro-lnd` | `maestro-types`, `maestro-backend`, `maestro-container` |
+| `maestro-engine` | all above |
+
+The `maestro` binary is hosted in `maestro-engine`; no separate CLI crate.
+
+Rust edition 2024, MSRV 1.95. Workspace dependencies are pinned to exact versions for backend reproducibility.
+
+---
+
+## 4. Domain model
+
+Defined in `maestro-types`. No I/O. No async.
+
+### 4.1 Closed enums
+
+```rust
+enum Implementation { Cln, Lnd }
+enum Close          { Cooperative, Unilateral }   // default Cooperative
+enum StopMode       { Graceful, Crash }           // default Graceful
+```
+
+Adding a backend requires a new `Implementation` variant and a matching impl crate.
+
+### 4.2 Node
+
+```rust
+struct Node {
+    identifier: String,
+    implementation: Implementation,
+    online: bool,
+    metadata: HashMap<String, String>,
+}
+```
+
+Invariants:
+
+- `identifier` is shape-valid (§2.2) and equals the key under which the `Node` is stored in `Network.nodes`.
+- `metadata` keys are disjoint from the built-in attribute names `identifier`, `implementation`, `online`.
+
+### 4.3 ChannelPolicy
+
+```rust
+struct ChannelPolicy {
+    fee_base: u32,
+    fee_per_million: u32,
+    htlc_minimum: u64,
+    htlc_maximum: u64,
+    cltv_expiry_delta: u16,
+    enabled: bool,                  // !(BOLT 7 disable bit)
+    max_accepted_htlcs: u16,        // BOLT 2 caps at 483
+    max_htlc_value_in_flight: u64,
+}
+```
+
+The first six fields are mutable at runtime via `SetChannelPolicy` (§7.10). The last two are immutable after channel open.
+
+### 4.4 Channel
+
+```rust
+struct Channel {
+    identifier: String,
+    source: String,
+    destination: String,
+    capacity: u64,
+    balance: u64,                   // outbound liquidity at source
+    forwards_count: u64,
+    closed: bool,
+    policy: ChannelPolicy,
+    metadata: HashMap<String, String>,
+}
+```
+
+A `Channel` represents **one direction** of a BOLT payment channel. A complete payment channel is two `Channel` records.
+
+Invariants:
+
+- `identifier` is shape-valid and equals the key under which the `Channel` is stored in `Network.channels`.
+- `balance ≤ capacity`. Violations are clamped to `capacity` with a warning, not rejected.
+- **Pairing.** For every `c ∈ Network.channels` there exists exactly one `c' ∈ Network.channels` with `c'.source = c.destination` and `c'.destination = c.source`.
+- `c.capacity = c'.capacity`.
+- At load time, `c.balance + c'.balance = c.capacity` exactly. Runtime drift via `BalanceDelta` is permitted.
+- `c.policy` and `c'.policy` are independent.
+- `metadata` keys are disjoint from `identifier`, `source`, `destination`, `capacity`, `balance`, `forwards_count`, `closed`, `policy`.
+
+Pairing is by `(source, destination)` swap. No naming convention links paired identifiers.
+
+### 4.5 Network
+
+```rust
+struct Network {
+    nodes: HashMap<String, Node>,
+    channels: HashMap<String, Channel>,
+}
+```
+
+The **active subgraph** is the projection where every node has `online = true` and every channel has `closed = false` with both endpoints in the active node set.
+
+Public methods:
+
+```rust
+fn is_channel_active(&self, c: &Channel) -> bool
+fn out_degree(&self, node: &str) -> u32
+fn in_degree(&self, node: &str)  -> u32
+fn degree(&self, node: &str)     -> u32      // distinct payment channels, = out_degree under pairing
+fn apply(&mut self, event: &NetworkEvent)
+```
+
+`apply` is idempotent for every variant except `BalanceDelta`. Producers may not replay deltas; consumers must tolerate redundant non-delta events.
+
+No derived attributes are cached. Degree, active subgraph, and other projections are computed on demand.
+
+### 4.6 NetworkEvent
+
+Closed enum, externally tagged on serialization via `kind: <snake_case>`.
+
+```rust
+enum NetworkEvent {
+    NodeWentOffline   { observer, node },
+    NodeCameOnline    { observer, node },
+    ChannelOpened     { observer, channel, source, destination, capacity },
+    ChannelClosed     { observer, channel },
+    BalanceDelta      { observer, channel, delta: i64 },
+    BalanceSet        { observer, channel, balance: u64 },
+    PeerConnected     { observer, peer },
+    PeerDisconnected  { observer, peer },
+    PolicyChanged     { observer, channel, policy },
+    BlockMined        { observer, hash, height: u64 },
+    GraphSnapshot     { observer, task, path },
+    PaymentAttempted  { observer, source, destination, amount, attempt_id },
+    PaymentSettled    { observer, source, destination, amount, attempt_id },
+    PaymentFailed     { observer, source, destination, amount, reason, attempt_id },
+    InvoiceCreated    { observer, destination, amount, attempt_id },
+    ExperimentStarted { observer, name, seed },
+    ExperimentStopped { observer, reason },
+    BringUpComplete   { observer, nodes, channels },
+    TaskStarted       { observer, task },
+    TaskStopped       { observer, task, outcome, reason },
+}
+```
+
+Contract:
+
+- Every variant carries `observer`: the alias of the entity that reported the fact. Engine-emitted events use the literal `"engine"`.
+- Every channel-bearing variant refers to exactly one direction of a payment channel.
+- `BalanceSet` is absolute. `BalanceDelta` is incremental; lossy delivery is recovered through reconciliation (§11.4).
+- Producers:
+  - Engine: `Experiment*`, `BringUpComplete`, `Task*`, `GraphSnapshot`, `NodeWentOffline` on `RemoveNode`.
+  - Backends: every channel/peer/balance/block event.
+  - Action handlers: payment lifecycle events.
+
+One enum, one stream. No parallel `NodeEvent` or `Observation` type.
+
+---
+
+## 5. Experiment schema
+
+Defined in `maestro-experiment`. Current schema version: `1`.
+
+Entry point:
+
+```rust
+Experiment::from_file(path) -> Result<Experiment, LoadError>
+```
+
+`from_file` is the only public construction path.
+
+### 5.1 Top-level
+
+```yaml
+schema_version: 1
+name: <identifier>
+description: <string>      # optional
+tags:                      # optional
+  - <string>
+seed: <u64>
+output:
+  root: <path>             # default ./results
+topology:
+  source: <path>           # relative to the experiment file's directory
+run:
+  tasks:
+    - <Task>
+    - ...
+```
+
+```rust
+struct Experiment {
+    schema_version: u32,
+    name: String,
+    description: Option<String>,
+    tags: Vec<String>,
+    seed: u64,
+    output: Output,
+    topology: TopologyRef,
+    run: Run,
+}
+```
+
+The run output directory is `<output.root>/<name>/<utc_iso8601>/`. The timestamp is resolved at engine startup. No template placeholders are supported in paths.
+
+### 5.2 Task
+
+```yaml
+- name: <identifier>
+  start: <Start>           # default: immediately
+  stop:  <Stop>            # default: on_completion
+  action: <Action>
+```
+
+```rust
+enum Start {
+    Immediately,
+    At(Duration),           // absolute experiment time
+    After(String),          // task name; fires when the named task stops
+}
+
+enum Stop {
+    OnCompletion,
+    After(Duration),        // max-runtime cap from this task's start
+    With(String),           // task name; fires when the named task stops
+}
+```
+
+`Stop::After` is a cap, not a delay. For a delay before a downstream task fires, use `Start::At` on the downstream task.
+
+Durations parse via `humantime` (`5s`, `100ms`, `1h30m`, `1d`).
+
+### 5.3 Actions
+
+Closed set of eleven variants.
+
+| YAML key | Type | Summary |
+|---|---|---|
+| `payment` | `Payment` | HTLC payment; one-shot or Poisson stream |
+| `mine_blocks` | `MineBlocks` | Block production; one-shot or Poisson stream |
+| `wait` | `Wait` | Sleep, honoring cancellation |
+| `add_node` | `AddNode` | Provision a new daemon at runtime |
+| `remove_node` | `RemoveNode` | Decommission a daemon (volume destroyed) |
+| `start_node` | `StartNode` | Resurrect a stopped daemon (volume preserved) |
+| `stop_node` | `StopNode` | Stop a daemon (`graceful` or `crash`) |
+| `open_channel` | `OpenChannel` | Open a directed channel |
+| `close_channel` | `CloseChannel` | Close one direction; partner observes via event stream |
+| `set_channel_policy` | `SetChannelPolicy` | Mutate fee/HTLC/CLTV/enabled on matched channels |
+| `snapshot` | `Snapshot` | Capture ground truth + observer beliefs + Brier |
+
+Per-action shape, YAML form, and runtime contract are in §7.
+
+### 5.4 Targets
+
+```rust
+enum NodeTarget {
+    Keyword(TargetKeyword),
+    Identifier(String),
+    Match(Vec<NodePredicate>),
+}
+// ChannelTarget has the identical shape with ChannelPredicate.
+
+enum TargetKeyword { All, Any }
+```
+
+YAML forms:
+
+```yaml
+target: all
+target: any
+target: alice
+target:
+  degree: above 10
+  implementation: cln
+```
+
+- `all` and `any` parse identically; the action handler distinguishes them (`Payment.source: any` samples one per firing; `SetChannelPolicy.target: all` applies to every match).
+- `Match` is a conjunction (AND) of one predicate per attribute key. No `or`, no `not` at the map level. Disjunction is expressed by listing additional tasks.
+- All target/action semantic interpretation lives in action handlers (§7), not in the schema validator.
+
+### 5.5 Predicates
+
+Closed enums, one variant per known attribute. Type checking is done at parse time.
+
+```rust
+enum NodePredicate {
+    Implementation { comparison, value: Implementation },
+    Online         { comparison, value: bool },
+    Degree         { comparison, value: u32 },
+    OutDegree      { comparison, value: u32 },
+    InDegree       { comparison, value: u32 },
+    Metadata       { key: String, comparison, value: String },
+}
+
+enum ChannelPredicate {
+    Capacity, Closed, ForwardsCount, Balance,
+    FeeBase, FeePerMillion, HtlcMinimum, HtlcMaximum,
+    CltvExpiryDelta, Enabled, MaxAcceptedHtlcs, MaxHtlcValueInFlight,
+    Metadata { key, comparison, value: String },
+}
+
+enum Comparison { Equals, NotEquals, Above, Below, AtLeast, AtMost }
+```
+
+YAML word-operator syntax (no symbols):
+
+```yaml
+- degree: above 10
+- implementation: cln                # implicit equals
+- enabled: true
+- fee_per_million: at_least 250
+- capacity: between 1000000 5000000
+- metadata:
+    key: region
+    value: us-east
+```
+
+- `above`, `below`, `at_least`, `at_most` are valid only on numeric attributes.
+- `equals` and `not` are valid on any attribute.
+- `between L H` is parser sugar; it expands to two AND-joined predicates (`at_least L` and `at_most H`) on the same attribute.
+- Unrecognized attribute keys fall through to `Metadata` lookup (string comparison only).
+
+Per-direction attributes (`fee_base`, `enabled`, `balance`, etc.) need no direction qualifier; each `Channel` is already one direction. A predicate that matches both halves of a paired channel returns both as independent target entries.
+
+### 5.6 Distributions
+
+```rust
+enum Distribution {
+    Constant(f64),
+    Normal     { mean: f64, std_dev: f64 },
+    LogNormal  { mu: f64, sigma: f64 },
+    Uniform    { min: f64, max: f64 },        // half-open [min, max)
+}
+```
+
+YAML:
+
+```yaml
+amount:
+  log_normal:
+    mu: 16.1
+    sigma: 0.5
+```
+
+`Distribution::sample` returns the raw draw. Callers that require positivity clamp at sample time.
+
+### 5.7 Seed registry
+
+```rust
+struct SeedRegistry { master: u64 }
+
+impl SeedRegistry {
+    fn new(master: u64) -> Self;
+    fn rng_for(&self, path: &str) -> impl RngCore;
+}
+```
+
+Each consumer obtains a sub-RNG seeded by `BLAKE3(master_seed ‖ stable_path)`. Path strings are stable for the lifetime of a task's identity; restructuring tasks reseeds them.
+
+### 5.8 Validation
+
+The validator runs schema-internal consistency checks only. Action-target semantic checks that depend on runtime network state (identifier existence, predicate hit count) are deferred to action handlers.
+
+Rules:
+
+1. `schema_version` equals the current schema version (1).
+2. Task names are pairwise distinct within `run.tasks`.
+3. Task names are shape-valid.
+4. Every `start.after` and `stop.with` reference names an existing task.
+5. The `start.after` dependency graph is acyclic.
+6. `Distribution` parameters are finite; `std_dev > 0`; `min < max` for `Uniform`.
+7. `Payment`: `source` and `destination` are not `all`; `count` requires `rate`; streaming with no `count` and `Stop::OnCompletion` is forbidden.
+8. `MineBlocks`: exactly one of `count` or `rate` is set.
+9. `SetChannelPolicy`: at least one policy field is `Some`.
+
+---
+
+## 6. Topology schema
+
+Defined in `maestro-graph`. GraphML, parsed via `roxmltree`. Entry point:
+
+```rust
+maestro_graph::load_file(path) -> Result<Network, LoadError>
+```
+
+### 6.1 Required attributes
+
+- Node: `implementation` ∈ `{cln, lnd}`.
+- Edge: `capacity` (`u64`).
+
+### 6.2 Optional attributes and defaults
+
+| Attribute | Type | Default |
+|---|---|---|
+| `online` (node) | bool | `true` |
+| `balance` | `u64` | `capacity / 2` |
+| `closed` | bool | `false` |
+| `forwards_count` | `u64` | `0` |
+| `fee_base` | `u32` | `1000` |
+| `fee_per_million` | `u32` | `1` |
+| `htlc_minimum` | `u64` | `1` |
+| `htlc_maximum` | `u64` | `0` |
+| `cltv_expiry_delta` | `u16` | `40` |
+| `enabled` | bool | `true` |
+| `max_accepted_htlcs` | `u16` | `483` |
+| `max_htlc_value_in_flight` | `u64` | `0` |
+
+Any other attribute key lands in `metadata: HashMap<String, String>`. Reserved keys that would collide with built-in fields are rejected at load time.
+
+### 6.3 Constraints
+
+Every Lightning channel is represented by exactly two GraphML edges, one per direction. The loader enforces:
+
+1. No self-loops.
+2. `directed="false"` edges are rejected.
+3. For every edge `(s → d)` there is exactly one edge `(d → s)`.
+4. Paired edges agree on `capacity`.
+5. `balance(forward) + balance(reverse) = capacity` exactly.
+6. `balance ≤ capacity` per edge.
+7. Channel identifiers are pairwise distinct.
+
+Dynamic-topology events nested inside GraphML entities are not parsed or acted on.
+
+---
+
+## 7. Action runtime contracts
+
+For each action: the type, the YAML form, the engine's behavior when the action fires, and the events the action causes to appear in the stream. Per-action failures are logged and the action returns `Completed`; no single action failure aborts the experiment.
+
+### 7.1 Payment
+
+```rust
+struct Payment {
+    source: NodeTarget,
+    destination: NodeTarget,
+    amount: Distribution,
+    rate: Option<f64>,
+    count: Option<u32>,
+}
+```
+
+```yaml
+payment:
+  source: any
+  destination: any
+  amount:
+    log_normal:
+      mu: 16.1
+      sigma: 0.5
+  rate: 1 per 1s       # optional
+  count: 500           # optional
+```
+
+Behavior:
+
+- `rate = None` → one firing.
+- `rate = Some(λ)` → Poisson stream with inter-arrival `Exp(λ)`, capped by `count` (if set) and by task stop conditions.
+
+Per firing:
+
+1. Resolve `source` and `destination` to one node each. `any` and predicate-match sample one per firing from the active node set via the task's RNG.
+2. Sample `amount` from the distribution and clamp to non-negative integer msat.
+3. On the destination backend: `new_invoice(amount)`. Emit `InvoiceCreated`.
+4. Emit `PaymentAttempted`.
+5. On the source backend: `pay_invoice(invoice)`. Emit `PaymentSettled { fees }` on Ok, `PaymentFailed { reason }` on Err.
+
+Per-firing errors do not interrupt the stream.
+
+### 7.2 MineBlocks
+
+```rust
+struct MineBlocks {
+    count: Option<u32>,
+    rate:  Option<f64>,
+}
+// Exactly one of count or rate is set; enforced at parse time.
+```
+
+```yaml
+mine_blocks:
+  count: 6
+# or
+mine_blocks:
+  rate: 1 per 10s
+```
+
+Behavior:
+
+- `count` → mine N blocks back-to-back via `SettlementBackend::mine_blocks(n, None)`.
+- `rate` → Poisson loop of `mine_block(None)` calls until cancelled.
+
+Each block emits a `BlockMined` event (produced by the settlement backend's polling loop, not the action handler).
+
+### 7.3 Wait
+
+```rust
+struct Wait { duration: Duration }
+```
+
+```yaml
+wait:
+  duration: 30s
+```
+
+Sleeps for `duration`. Emits no events. Returns `Cancelled` on master/task cancellation.
+
+### 7.4 AddNode
+
+```rust
+struct AddNode {
+    identifier: String,
+    implementation: Implementation,
+}
+```
+
+```yaml
+add_node:
+  identifier: dave
+  implementation: cln
+```
+
+Behavior:
+
+1. `factory.provision(identifier, implementation)` → container + daemon.
+2. `backend.identifier()` → daemon public key.
+3. `aliases.bind_node(identifier, public_key)`.
+4. Register backend; spawn its `subscribe_events` forwarder into the broadcast.
+
+`identifier` collision with an existing node is a runtime error.
+
+### 7.5 RemoveNode
+
+```rust
+struct RemoveNode { target: NodeTarget }
+```
+
+For each resolved target:
+
+1. Drop the backend handle from the registry.
+2. `factory.decommission(alias)` — container removed, volume destroyed.
+3. Emit `NodeWentOffline { observer: alias, node: alias }`.
+
+### 7.6 StartNode
+
+```rust
+struct StartNode { target: NodeTarget }
+```
+
+For each resolved target that is not currently registered: `factory.provision(alias, implementation)` with the implementation from `Network.nodes[alias]`. The container's volume from a prior `StopNode` is preserved by the factory; the daemon resumes from the same chain state.
+
+### 7.7 StopNode
+
+```rust
+struct StopNode {
+    target: NodeTarget,
+    mode:   StopMode,            // default Graceful
+}
+```
+
+For each resolved target:
+
+- `Graceful`: `backend.stop(Graceful)` (daemon RPC stop). On success, `factory.graceful_stop(alias)` (remove container, preserve volume).
+- `Crash`: `backend.stop(Crash)` returns `BackendError::Remote`; the engine calls `factory.crash(alias)` (SIGKILL the container). Peers observe TCP timeout.
+
+The backend handle is removed from the registry after stop.
+
+### 7.8 OpenChannel
+
+```rust
+struct OpenChannel {
+    source: String,
+    destination: String,
+    capacity: u64,
+}
+```
+
+Behavior:
+
+1. Resolve `source` and `destination` backends; look up `destination`'s public key via `AliasMap`.
+2. If `source.wallet_balance() < max(capacity × fund_multiplier, fund_floor)`, top up via settlement, mine `confirmation_blocks`, and wait until the wallet observes the deposit (subject to the funding settle deadline).
+3. `source.open_channel(destination_pubkey, capacity, push=0)` → daemon channel identifier.
+4. `aliases.bind_channel(forward_alias, daemon_id)` and `aliases.bind_channel(reverse_alias, daemon_id)`.
+5. Emit synthetic `ChannelOpened` events for both directions.
+
+### 7.9 CloseChannel
+
+```rust
+struct CloseChannel {
+    identifier: String,
+    kind: Close,                 // default Cooperative
+}
+```
+
+Behavior:
+
+1. Resolve `identifier` to a `Channel` and to its `(source, daemon_id)` pair through `AliasMap`.
+2. `source.close_channel(daemon_id, kind)`.
+3. Emit `ChannelClosed` for both directional aliases.
+
+No predicate-driven close is supported.
+
+### 7.10 SetChannelPolicy
+
+```rust
+struct SetChannelPolicy {
+    target: ChannelTarget,
+    fee_base:          Option<u32>,
+    fee_per_million:   Option<u32>,
+    htlc_minimum:      Option<u64>,
+    htlc_maximum:      Option<u64>,
+    cltv_expiry_delta: Option<u16>,
+    enabled:           Option<bool>,
+}
+```
+
+For each resolved channel:
+
+- `source.update_policy(daemon_id, fee_base, fee_per_million, htlc_minimum, htlc_maximum, cltv_expiry_delta, enabled)`.
+
+Per-channel failures are logged. Schema rejects requests where every field is `None`.
+
+### 7.11 Snapshot
+
+```rust
+struct Snapshot { target: NodeTarget }
+```
+
+`target` selects observer nodes. Behavior:
+
+1. Read-lock `Network`; clone it.
+2. For each registered backend, overlay `backend.local_channel_balances()` onto the clone (authoritative balances at capture time). `balance > capacity` is clamped to `capacity` with a warning.
+3. For each observer alias, `backend.snapshot(&network, &aliases)` → `ChannelBeliefs`.
+4. Compute Brier scores per `(observer, edge)` (§13).
+5. Write `topology.json`, `beliefs.json`, `brier.json` into `<run_dir>/<task>/`.
+6. Emit `GraphSnapshot { task, path }`.
+
+The three files share a `task` and `timestamp` header (seconds since experiment start).
+
+---
+
+## 8. Backend traits
+
+Defined in `maestro-backend`. No implementations.
+
+### 8.1 SettlementBackend
+
+```rust
+#[async_trait]
+trait SettlementBackend: Send + Sync {
+    async fn start(&mut self) -> Result<(), BackendError>;
+    async fn stop(&mut self)  -> Result<(), BackendError>;
+    async fn mine_block(&self, to: Option<&str>) -> Result<BlockHash, BackendError>;
+    async fn mine_blocks(&self, n: u32, to: Option<&str>) -> Result<(), BackendError>;
+    async fn send_to_address(&self, addr: &str, amount: u64)
+        -> Result<TransactionIdentifier, BackendError>;
+    async fn block_height(&self) -> Result<u64, BackendError>;
+    async fn subscribe_events(&self) -> Result<BoxStream<'static, NetworkEvent>, BackendError>;
+}
+```
+
+Contract:
+
+- One settlement backend serves the entire experiment.
+- `subscribe_events` emits exactly one `BlockMined` per new tip; backends must not replay blocks observed before `start`.
+
+### 8.2 NodeBackend
+
+```rust
+#[async_trait]
+trait NodeBackend: Send + Sync {
+    async fn stop(&self, mode: StopMode) -> Result<(), BackendError>;
+
+    async fn identifier(&self)    -> Result<String, BackendError>;     // hex pubkey
+    async fn new_address(&self)   -> Result<String, BackendError>;
+    async fn wallet_balance(&self)-> Result<u64, BackendError>;        // msat
+    async fn connect_peer(&self, peer: &str, addr: &str) -> Result<(), BackendError>;
+
+    async fn open_channel(&self, peer: &str, capacity: u64, push: u64)
+        -> Result<String, BackendError>;
+
+    async fn pay_invoice(&self, invoice: &str) -> Result<u64, BackendError>;   // fees msat
+    async fn new_invoice(&self, amount: u64)   -> Result<String, BackendError>;
+    async fn close_channel(&self, channel: &str, kind: Close) -> Result<(), BackendError>;
+
+    async fn update_policy(
+        &self,
+        channel: &str,
+        fee_base: Option<u32>,
+        fee_per_million: Option<u32>,
+        htlc_minimum: Option<u64>,
+        htlc_maximum: Option<u64>,
+        cltv_expiry_delta: Option<u16>,
+        enabled: Option<bool>,
+    ) -> Result<(), BackendError>;
+
+    async fn subscribe_events(&self)
+        -> Result<BoxStream<'static, NetworkEvent>, BackendError>;
+    async fn reconcile(&self) -> Result<(), BackendError>;
+    async fn local_channel_balances(&self)
+        -> Result<Vec<(String, u64)>, BackendError>;
+    async fn snapshot(&self, network: &Network, aliases: &AliasMap)
+        -> Result<ChannelBeliefs, BackendError>;
+}
+```
+
+Contract:
+
+- `pay_invoice` returns fees paid, in msat. Per-route attribution is not surfaced.
+- `update_policy`: `None` leaves a field untouched; `Some(_)` writes it. Daemons that cannot express a per-channel field for some option may surface `BackendError::Remote` or warn and ignore.
+- `subscribe_events` may emit `BalanceDelta` (incremental) or `BalanceSet` (absolute). At least one `BalanceSet` per channel is emitted on subscription startup so that consumers can establish ground truth without prior delta history.
+- `reconcile` re-emits `BalanceSet` for every channel known to the backend. Called by the engine to recover from broadcast-channel lag (§11.4).
+- `local_channel_balances` returns daemon-keyed pairs; the engine translates through `AliasMap`.
+- `snapshot` returns per-channel curves on the shared `linear_sweep(capacity, SAMPLE_COUNT)` grid (§13.1).
+- All channel arguments passed to the backend are daemon-side identifiers, never aliases.
+
+### 8.3 BackendError
+
+```rust
+enum BackendError {
+    Startup(String),         // backend failed to come up
+    Remote(String),          // daemon returned an error
+    Transport(String),       // network/HTTP/RPC layer failure
+    Timeout,
+}
+```
+
+Four variants. No `Auth`, `NotFound`, or `Unsupported`.
+
+### 8.4 Belief samples
+
+```rust
+struct ProbabilitySample { amount: u64, probability: f64 }
+type ChannelBeliefs = HashMap<String, Vec<ProbabilitySample>>;
+
+const SAMPLE_COUNT: usize = 100;
+fn linear_sweep(capacity: u64, count: usize) -> Vec<u64>;
+```
+
+`linear_sweep(capacity, n)` returns `n` ascending amounts equal to `(k+1) · capacity / (n+1)` for `k ∈ [0, n)`. Endpoints (`0`, `capacity`) are excluded — they are structurally saturated and would be free wins for any estimator.
+
+Keys in the returned `ChannelBeliefs` are user aliases, not daemon identifiers.
+
+---
+
+## 9. Alias map
+
+`AliasMap` is the single bidirectional binding between user-facing aliases and daemon-generated identifiers.
+
+```rust
+struct AliasMap { /* synchronized inner */ }
+
+impl AliasMap {
+    fn new() -> Self;
+
+    fn bind_node(&self, alias: &str, node_id: &str) -> Result<(), AliasError>;
+    fn node_identifier_of(&self, alias: &str) -> Option<String>;
+    fn alias_of(&self, node_id: &str) -> Option<String>;
+
+    fn bind_channel(&self, alias: &str, channel_id: &str) -> Result<(), AliasError>;
+    fn channel_identifier_of(&self, alias: &str) -> Option<String>;
+    fn aliases_of(&self, channel_id: &str) -> Vec<String>;
+}
+
+enum AliasError {
+    Conflict { kind, key, existing, proposed },
+}
+```
+
+Contract:
+
+- `bind_*` is idempotent on identical re-binding. Any other binding for an already-bound key raises `Conflict`.
+- A node alias maps to exactly one node identifier and vice versa.
+- A channel alias maps to exactly one channel identifier. A channel identifier may map back to up to two aliases (one per direction).
+- Backends never see aliases. The engine performs all translation at the boundary.
+
+---
+
+## 10. Orchestration
+
+The `maestro` binary parses CLI flags, loads inputs, runs the lifecycle, and exits.
+
+### 10.1 CLI
+
+```
+maestro --experiment <path>
+        [--max-duration <duration>]
+        [--output-root <path>]
+        [--confirmation-blocks <u32>]      # default 6
+        [--fund-multiplier <f64>]          # default 2.0
+        [--fund-floor <msat>]              # default 100_000_000
+        [--work-root <path>]
+        [--bitcoind-image <ref>]
+        [--cln-image <ref>]
+        [--lnd-image <ref>]
+        [--dry-run]
+```
+
+`--dry-run` validates inputs and exits without launching containers. `--max-duration` cancels the master cancellation token after the given duration; the engine reports `timed_out: true` in its return value.
+
+### 10.2 Lifecycle
+
+The engine executes phases in order:
+
+1. **Initialize.** Parse CLI; raise `RLIMIT_NOFILE` soft to 4096; load experiment YAML; load topology GraphML; resolve the run directory; initialize tracing.
+2. **State.** Construct `Arc<RwLock<Network>>` seeded with the topology. Spawn the state task (§11.1). Open the events writer (§12.1) and the snapshot writer. Spawn the writer pump and reconcile consumer.
+3. **`ExperimentStarted`** event emitted.
+4. **Bring-up** (§10.3).
+5. **`BringUpComplete`** event emitted.
+6. **Schedule.** Compile the task graph (§10.4). Run tasks concurrently, racing against the `--max-duration` timer.
+7. **`ExperimentStopped`** event emitted with reason `completed` or `max_duration`.
+8. **Tear-down.** For every registered node alias, `factory.decommission(alias)`.
+9. **Drain.** Drop all event senders; await the writer task to flush; return a `RunSummary`.
+
+### 10.3 Bring-up
+
+For each node in the loaded topology, in arbitrary order:
+
+1. `factory.provision(alias, implementation)` → container + daemon.
+2. `backend.identifier()` → public key.
+3. `aliases.bind_node(alias, public_key)`.
+4. Register the backend.
+5. Spawn the backend's `subscribe_events` forwarder into the broadcast channel.
+
+After all nodes are up:
+
+6. Fund every source node to at least `max(total_outgoing_capacity × fund_multiplier, fund_floor)` msat via settlement transfers, with one block mined between transfers and an additional five blocks at the end. The funding settle deadline (default 30 s per node) is non-fatal on timeout.
+7. Connect peers, deduped by sorted alias pair.
+8. For each Lightning channel (selected by canonical side, where `source < destination`), call `source.open_channel(destination_pubkey, capacity, push=0)`. Bind both directional aliases to the returned daemon identifier. Emit synthetic `ChannelOpened` events for both directions.
+9. Mine `--confirmation-blocks` blocks.
+10. For each opened channel, push the initial policy from the topology via `update_policy`. Fields not supported by the destination backend are silently skipped.
+
+### 10.4 Scheduler
+
+Compilation:
+
+1. Validate task name uniqueness.
+2. Validate all `start.after` and `stop.with` references.
+3. Detect cycles in `start.after` chains.
+
+Execution per task:
+
+1. Wait for `Start`:
+   - `Immediately`: enter immediately.
+   - `At(d)`: sleep until experiment time `d`.
+   - `After(name)`: wait on the named task's `stopped` notify.
+2. Emit `TaskStarted`.
+3. Race action execution against:
+   - Master cancellation (from `--max-duration` or engine shutdown).
+   - `Stop::After(d)` timer.
+   - `Stop::With(name)` notify.
+4. Emit `TaskStopped { outcome, reason }`.
+5. Signal the task's `started` and `stopped` notifies (with `AtomicBool` for late waiters).
+
+Cancellation cascades via `tokio_util::sync::CancellationToken`: master cancels per-task tokens; per-task tokens cancel running actions.
+
+---
+
+## 11. State and event flow
+
+### 11.1 Network ownership
+
+The engine holds the single mutable `Network` instance as `Arc<RwLock<Network>>`. The state task is the only writer.
+
+### 11.2 Broadcast channel
+
+All events flow through a single `tokio::sync::broadcast::Sender<NetworkEvent>`. Capacity is fixed (default 32 768) and sized so that a slow consumer can fall up to ~2 s behind a steady-state 16k ev/s producer ceiling without lagging.
+
+Producers:
+
+- Each `NodeBackend::subscribe_events` and `SettlementBackend::subscribe_events` stream, forwarded by a per-backend task.
+- Action handlers (payment lifecycle, `ChannelOpened`/`ChannelClosed` synthesis, `NodeWentOffline` from `RemoveNode`).
+- The engine itself (`Experiment*`, `BringUpComplete`, `Task*`).
+
+Consumers:
+
+- The state task (applies events to `Network`).
+- The writer pump (translates and serializes to `events.jsonl`).
+- The reconcile consumer (acts on `RecvError::Lagged`).
+
+### 11.3 Translation
+
+The writer pump and the state task translate daemon-side channel identifiers in incoming events to user aliases via `AliasMap` before applying or emitting.
+
+Rules:
+
+- `ChannelOpened` from a backend stream with an empty `source` is dropped; the engine has already synthesized the per-direction events at bring-up or `OpenChannel`.
+- `ChannelClosed` fans out to one event per bound alias for the affected daemon identifier (both halves of the pair).
+- For events on per-direction state (`BalanceDelta`, `BalanceSet`, `PolicyChanged`), the alias whose `source = observer` is selected from the bound aliases.
+
+### 11.4 Reconciliation
+
+When the state task receives `broadcast::error::RecvError::Lagged(n)`, it forwards a `ReconcileRequest::LaggedBroadcast` to the reconcile consumer. The reconcile consumer calls `NodeBackend::reconcile` on every registered backend, which re-emits `BalanceSet` for every channel known to that backend.
+
+This is the only mechanism by which `BalanceSet` is preferred over `BalanceDelta` at steady state. Backends emit deltas during normal operation because they are smaller and order-preserving; sets are the recovery mechanism.
+
+In-flight HTLC tracker state on the LND backend is not part of reconciliation; a missed `forward_event` results in a dropped `BalanceDelta` recovered through the next set.
+
+---
+
+## 12. Output
+
+Per run: a single directory at `<output.root>/<name>/<utc_iso8601>/` containing one or more files.
+
+### 12.1 `events.jsonl`
+
+One JSON object per line. Shape:
+
+```json
+{ "timestamp": 0.123, "kind": "balance_delta", "observer": "alice",
+  "channel": "ch_42", "delta": -100000 }
+```
+
+- `timestamp` is `f64` seconds since experiment start; sub-second precision; same clock as snapshot artifacts.
+- `kind` is the snake_case variant name from §4.6.
+- The variant's payload is flattened into the top-level object; `observer` is part of the payload.
+
+There is one `events.jsonl` per run. No per-kind split. No alternative output formats.
+
+Records are produced by a single writer task fed by an mpsc channel from the writer pump. The writer flushes on shutdown after all senders are dropped.
+
+### 12.2 Snapshot artifacts
+
+For each `Snapshot` action, three files in `<run_dir>/<task>/`:
+
+| File | Content |
+|---|---|
+| `topology.json` | `{ task, timestamp, topology: Network }` — ground truth with overlaid authoritative balances |
+| `beliefs.json` | `{ task, timestamp, beliefs: { <observer>: ChannelBeliefs } }` |
+| `brier.json` | `{ task, timestamp, brier: { <observer>: { <channel>: { brier, distance, kind } } } }` |
+
+All three share the same `task` and `timestamp` header. `events.jsonl` carries a `graph_snapshot { task, path }` record pointing at the directory so the timeline aligns.
+
+### 12.3 `maestro.log`
+
+Tracing-subscriber output for the run at level `info` and above. Same `t0` anchor as `events.jsonl`. Volume is low; the writer is synchronous.
+
+---
+
+## 13. Snapshot computation
+
+### 13.1 Sweep grid
+
+Per channel:
+
+```
+a_k = (k + 1) · capacity / (SAMPLE_COUNT + 1)    for k ∈ [0, SAMPLE_COUNT)
+SAMPLE_COUNT = 100
+```
+
+Endpoints `0` and `capacity` are excluded. The grid is identical across observers and across backends; cross-model comparison is by index.
+
+### 13.2 Brier kinds
+
+For each `(observer, edge)`, the kind is one cell of the table
+
+| | observer has curve | observer has no curve |
+|---|---|---|
+| edge in ground truth | `matched` | `unknown` |
+| edge not in ground truth | `phantom` | (absent) |
+
+Outcome at sample `k`: `outcome_k = (a_k < edge.balance)` evaluated as `0.0` or `1.0`. The strict inequality matches the `P = 0` boundary convention used by askrene.
+
+Per-kind Brier definition (mean squared error over the sample grid):
+
+- `matched`: `mean_k (P_k − outcome_k)²`.
+- `phantom`: ground-truth edge does not exist, so `outcome_k = 0` everywhere; reduces to `mean_k P_k²`.
+- `unknown`: observer has no curve, so `P_k = 0` everywhere; reduces to `mean_k outcome_k²`, which equals the fraction of samples below `balance`.
+
+Self-channels (observer = source or destination) are omitted from the table.
+
+The `unknown` cell measures ground-truth balance, not belief quality. Aggregations that average across kinds must hold the kind mix constant.
+
+### 13.3 Hop distance
+
+Per `(observer, edge)`:
+
+```
+distance = min(hops(observer, edge.source), hops(observer, edge.destination))
+```
+
+BFS uses an undirected adjacency built from `Network.channels` including `closed = true` channels — so distance survives `CloseChannel`. For a routable-view distance, consumers re-derive from `topology.channels` filtered by `!closed`.
+
+`distance` is `None` for `phantom` edges (endpoints absent from the ground-truth network) and for endpoints in a different connected component from the observer.
+
+---
+
+## 14. Non-goals
+
+The following are deliberately excluded.
+
+**Backends.** LDK, Eclair, Electrum. Two implementations keeps the trait honest; more changes nothing useful.
+
+**Schema.** Mid-experiment topology evolution from GraphML-embedded events. Cross-axis predicate targeting. A `sample` target variant. `_msat` field suffixes. String-keyed attribute maps outside `metadata`. Per-direction `Direction` qualifiers in predicates.
+
+**Actions.** `Pause` / `Unpause`. `SetNode` for runtime per-node mutation. Node-level latency injection. HTLC-level actions.
+
+**Events.** HTLC-level events (`HtlcAdded`, `HtlcSettled`, `HtlcRejected`). A separate `NodeEvent` or `Observation` enum parallel to `NetworkEvent`. Action handlers as the source of arbitrary network events (only payment-lifecycle and topology-synthesis events).
+
+**Engine.** Caching of derived `Network` attributes (`ArcSwap`, `DerivedAttributes`, TTL caches). Routes returned from `pay_invoice`. Injectable clocks. ZMQ block notifications. Templates in output paths. Multiple output files per run. A separate CLI crate.
+
+**Identifiers.** Typed newtypes for daemon identifiers above the backend layer. A typed `Duration` or `Rate` newtype.
+
+---
+
+## 15. Open items
+
+Disagreements between this spec and the current code. Each should be resolved by either changing the code or revising the spec.
+
+| # | Spec says | Code does |
+|---|---|---|
+| 1 | `PolicyChanged` is in the event enum and may be emitted by backends. | No backend subscribes to gossip `channel_update`; no backend emits `PolicyChanged`. Engine does not synthesize it on `SetChannelPolicy` either. |
+| 2 | `NodeWentOffline` / `NodeCameOnline` are part of the event model. | Only `RemoveNode` produces `NodeWentOffline`; `StopNode` does not. `NodeCameOnline` is never emitted. |
+| 3 | `update_policy` accepts six options per the trait contract. | CLN backend returns `BackendError::Remote` on `Some` for `cltv_expiry_delta` or `enabled`. LND backend silently drops `enabled`. |
+| 4 | Reconciliation restores absolute truth across all live state. | Reconciliation re-emits `BalanceSet` only. In-flight HTLC tracker state on LND is best-effort and not reconciled. |
+| 5 | `ChannelBeliefs` is keyed by user alias. | True at the public boundary; intermediate stages in some backends key by daemon identifier before translation. Spec leaves this implementation-defined. |
+| 6 | `BalanceDelta` payload is `{observer, channel, delta}`. | CLN-emitted `balance_delta` events also carry an `event_identifier` (backend-side dedup key, format `cln-cm-<channel>-untagged-<timestamp>`). Either the field becomes part of the contract or it's stripped at the writer-pump boundary. |

@@ -1,0 +1,31 @@
+schema_version: 1
+name: tiny_smoke
+description: 2-node smoke test to validate the snapshot fix end-to-end.
+seed: 42
+
+topology:
+  source: tiny_topology.graphml
+
+run:
+  tasks:
+    - name: snapshot_after_bringup
+      action:
+        snapshot:
+          target: all
+
+    - name: pay_alice_to_bob
+      start:
+        after: snapshot_after_bringup
+      action:
+        payment:
+          source: alice
+          destination: bob
+          amount:
+            constant: 100000
+
+    - name: snapshot_after_payment
+      start:
+        after: pay_alice_to_bob
+      action:
+        snapshot:
+          target: all
