@@ -2,6 +2,9 @@
 resolver = "2"
 members = [
     "crates/maestro-types",
+    "crates/maestro-experiment",
+    "crates/maestro-graph",
+    "crates/maestro-backend",
 ]
 
 [workspace.package]
@@ -69,3 +72,6 @@ tokio-tungstenite = { version = "0.24", default-features = false, features = ["c
 
 # workspace internal
 maestro-types      = { path = "crates/maestro-types" }
+maestro-experiment = { path = "crates/maestro-experiment" }
+maestro-graph      = { path = "crates/maestro-graph" }
+maestro-backend    = { path = "crates/maestro-backend" }

@@ -1,0 +1,16 @@
+[package]
+name = "maestro-backend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+maestro-types = { workspace = true }
+async-trait   = { workspace = true }
+futures       = { workspace = true }
+serde         = { workspace = true }
+thiserror     = { workspace = true }
+
+[dev-dependencies]
+serde_json    = { workspace = true }

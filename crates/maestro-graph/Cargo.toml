@@ -1,0 +1,12 @@
+[package]
+name = "maestro-graph"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+maestro-types = { workspace = true }
+roxmltree     = { workspace = true }
+thiserror     = { workspace = true }
+serde         = { workspace = true }
