@@ -5,6 +5,7 @@ members = [
     "crates/maestro-experiment",
     "crates/maestro-graph",
     "crates/maestro-backend",
+    "crates/maestro-container",
 ]
 
 [workspace.package]
@@ -75,3 +76,4 @@ maestro-types      = { path = "crates/maestro-types" }
 maestro-experiment = { path = "crates/maestro-experiment" }
 maestro-graph      = { path = "crates/maestro-graph" }
 maestro-backend    = { path = "crates/maestro-backend" }
+maestro-container  = { path = "crates/maestro-container" }

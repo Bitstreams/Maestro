@@ -1,0 +1,15 @@
+[package]
+name = "maestro-container"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bollard       = { workspace = true }
+tokio         = { workspace = true }
+async-trait   = { workspace = true }
+futures-util  = { workspace = true }
+thiserror     = { workspace = true }
+tracing       = { workspace = true }
+bytes         = { workspace = true }
