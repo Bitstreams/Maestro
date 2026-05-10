@@ -1,0 +1,26 @@
+[package]
+name = "maestro-lnd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+maestro-types     = { workspace = true }
+maestro-backend   = { workspace = true }
+maestro-container = { workspace = true }
+async-trait       = { workspace = true }
+futures           = { workspace = true }
+reqwest           = { workspace = true }
+serde             = { workspace = true }
+serde_json        = { workspace = true }
+thiserror         = { workspace = true }
+tokio             = { workspace = true }
+tracing           = { workspace = true }
+hex               = { workspace = true }
+bytes             = { workspace = true }
+
+[dev-dependencies]
+maestro-types     = { workspace = true }
+tokio             = { workspace = true }
+futures           = { workspace = true }

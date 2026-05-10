@@ -6,6 +6,9 @@ members = [
     "crates/maestro-graph",
     "crates/maestro-backend",
     "crates/maestro-container",
+    "crates/maestro-bitcoind",
+    "crates/maestro-cln",
+    "crates/maestro-lnd",
 ]
 
 [workspace.package]
@@ -77,3 +80,6 @@ maestro-experiment = { path = "crates/maestro-experiment" }
 maestro-graph      = { path = "crates/maestro-graph" }
 maestro-backend    = { path = "crates/maestro-backend" }
 maestro-container  = { path = "crates/maestro-container" }
+maestro-bitcoind   = { path = "crates/maestro-bitcoind" }
+maestro-cln        = { path = "crates/maestro-cln" }
+maestro-lnd        = { path = "crates/maestro-lnd" }
