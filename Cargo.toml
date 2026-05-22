@@ -9,6 +9,7 @@ members = [
     "crates/maestro-bitcoind",
     "crates/maestro-cln",
     "crates/maestro-lnd",
+    "crates/maestro-engine",
 ]
 
 [workspace.package]
