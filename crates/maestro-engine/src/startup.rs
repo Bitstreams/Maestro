@@ -7,7 +7,7 @@
 use crate::actions::lifecycle::FactoryHandle;
 use maestro_backend::AliasMap;
 use crate::backends::BackendRegistry;
-use futures::StreamExt;
+use futures::stream::{self, StreamExt};
 use maestro_backend::SettlementBackend;
 use maestro_types::{Network, NetworkEvent};
 use std::sync::Arc;
@@ -66,6 +66,11 @@ pub enum StartupError {
 /// so tests can fake it).
 pub use crate::funding::FundingParams;
 
+/// Concurrent in-flight `factory.provision` calls during bring-up. High enough to keep Docker's request queue saturated
+/// on a ~1000-node experiment (sequential at ~5-10 s/container = hours); low enough that a typical daemon serves the
+/// burst without saturating either the API socket or the host's file-descriptor budget.
+const BRING_UP_PARALLELISM: usize = 16;
+
 #[allow(clippy::too_many_arguments)]
 pub async fn bring_up<F>(
     topology: &Network,
@@ -86,24 +91,41 @@ where
 
     let mut forwarder_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
-    for (alias, node) in &topology.nodes {
-        debug!(alias, implementation = ?node.implementation, "provisioning");
-        let backend = factory
-            .provision(alias, node.implementation)
-            .await
-            .map_err(|source| StartupError::Provision { alias: alias.clone(), source })?;
-        let public_key =
-            backend.identifier().await.map_err(|source| StartupError::Identifier { alias: alias.clone(), source })?;
-        if let Err(e) = aliases.bind_node(alias, &public_key) {
+    // Per-node work (provision → register → identifier → subscribe) runs concurrently up to BRING_UP_PARALLELISM;
+    // bookkeeping (alias bind, forwarder spawn) happens in completion order on the consume side. Backends are inserted
+    // into the registry the moment `provision` returns so that a later failure in this future — or cancellation when a
+    // sibling future fails and `buffer_unordered` drops the stream — still leaves a handle for `tear_down` to find.
+    let provisions = stream::iter(topology.nodes.iter().map(|(alias, node)| {
+        let factory = factory.clone();
+        let backends = backends.clone();
+        let alias = alias.clone();
+        let implementation = node.implementation;
+        async move {
+            debug!(alias = %alias, implementation = ?implementation, "provisioning");
+            let backend = factory
+                .provision(&alias, implementation)
+                .await
+                .map_err(|source| StartupError::Provision { alias: alias.clone(), source })?;
+            backends.insert(alias.clone(), Arc::clone(&backend));
+            let public_key = backend
+                .identifier()
+                .await
+                .map_err(|source| StartupError::Identifier { alias: alias.clone(), source })?;
+            let stream = backend
+                .subscribe_events()
+                .await
+                .map_err(|source| StartupError::Subscribe { alias: alias.clone(), source })?;
+            Ok::<_, StartupError>((alias, public_key, stream))
+        }
+    }))
+    .buffer_unordered(BRING_UP_PARALLELISM);
+
+    tokio::pin!(provisions);
+    while let Some(result) = provisions.next().await {
+        let (alias, public_key, mut stream) = result?;
+        if let Err(e) = aliases.bind_node(&alias, &public_key) {
             warn!(error = %e, alias, "alias binding rejected during bring-up");
         }
-        backends.insert(alias.clone(), Arc::clone(&backend));
-
-        // Pump each backend's stream into the broadcast via a per-backend forwarding task.
-        let mut stream = backend
-            .subscribe_events()
-            .await
-            .map_err(|source| StartupError::Subscribe { alias: alias.clone(), source })?;
         let tx = events_sender.clone();
         let alias_for_task = alias.clone();
         forwarder_handles.push(tokio::spawn(async move {

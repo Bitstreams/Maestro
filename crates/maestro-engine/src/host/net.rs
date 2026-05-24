@@ -68,13 +68,18 @@ impl PortAllocator {
         self.next.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Returns the next port that is not currently bound on the host loopback. Docker Desktop's vpnkit on macOS can
-    /// leak host-network port reservations from forcefully-removed containers, and a fresh run colliding with one of
-    /// those stale bindings causes container start to fail with an empty body — skipping pre-bound ports avoids it.
+    /// Returns the next port that is not currently bound. Probes `0.0.0.0` to match the address the container runtime
+    /// binds — a loopback-only check misses reservations held on `0.0.0.0` by another interface (notably Docker
+    /// Desktop's vpnkit on macOS, which leaks them from forcefully-removed containers). The 20ms re-bind closes most of
+    /// the TOCTOU window before the runtime takes over.
     pub fn next_free(&self) -> u16 {
         loop {
             let p = self.next.fetch_add(1, Ordering::Relaxed);
-            if std::net::TcpListener::bind(("127.0.0.1", p)).is_ok() {
+            if std::net::TcpListener::bind(("0.0.0.0", p)).is_err() {
+                continue;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            if std::net::TcpListener::bind(("0.0.0.0", p)).is_ok() {
                 return p;
             }
         }

@@ -292,21 +292,24 @@ impl ContainerManager {
 
         debug!(container = %spec.name, id = %created.id, "created");
 
-        // Docker Desktop on macOS occasionally returns an empty body on /containers/{id}/start, which bollard surfaces as
-        // a JSON deserialize error ("expected value at line 1 column 1"). The daemon usually catches up within a second,
-        // but provisioning ~100 nodes back-to-back has hit the cap repeatedly — 8 attempts gives a 4s ceiling.
+        // Empty-body errors here are almost always Docker's plain-text "port already allocated" failing to parse as
+        // bollard's JSON envelope. Structural fix lives in `PortAllocator::next_free`; this is the residual safety net
+        // for transient hiccups. Short budget — a persistent failure means the port really is wedged and retrying the
+        // same container ID won't recover.
         let mut start_attempts = 0u32;
         loop {
             match self.docker.start_container(&created.id, None::<StartContainerOptions<String>>).await {
                 Ok(()) => break,
-                Err(e) if start_attempts < 8 && format!("{e}").contains("expected value at line 1 column 1") => {
+                Err(e) if start_attempts < 4 && format!("{e}").contains("expected value at line 1 column 1") => {
+                    let backoff_ms = 200u64 << start_attempts;
                     start_attempts += 1;
                     warn!(
                         container = %spec.name,
                         attempt = start_attempts,
-                        "Docker daemon returned empty body on container start; retrying after 500ms"
+                        backoff_ms,
+                        "Docker daemon returned empty body on container start; backing off"
                     );
-                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                 }
                 Err(e) => return Err(ContainerError::Start(e)),
             }

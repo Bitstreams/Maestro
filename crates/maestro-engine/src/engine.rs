@@ -171,6 +171,12 @@ impl Engine {
                 // Tear down partially-provisioned containers so the user doesn't have to `docker rm -f` to retry.
                 warn!(error = %e, "bring-up failed; tearing down provisioned nodes");
                 tear_down(self.config.factory.clone(), backends.clone()).await;
+                // Parallel bring-up edge: an in-flight `factory.provision` future cancelled when a sibling failed may
+                // have started a container that the factory's internal handle map never recorded, so `tear_down`
+                // skips it. Sweep by name prefix as a backstop. No-op when no ContainerManager (test/dry-run).
+                if let Some(cm) = &self.config.container {
+                    cm.purge_by_name_prefix(crate::host::net::CONTAINER_NAME_PREFIX).await;
+                }
                 return Err(e.into());
             }
         };
