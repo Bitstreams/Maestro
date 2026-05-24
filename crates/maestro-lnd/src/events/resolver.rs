@@ -7,8 +7,8 @@ use std::sync::Mutex;
 
 #[derive(Default)]
 pub(crate) struct ChannelIdResolver {
-    /// chan_id → channel_point (`txid:idx`). Also stores `channel_point → channel_point` so callers can call
-    /// `resolve` uniformly regardless of which shape they received.
+    /// `chan_id` → `channel_point` (`funding_txid:output_index`). Also stores `channel_point` →
+    /// `channel_point` so callers can call `resolve` uniformly regardless of which shape they received.
     map: Mutex<HashMap<String, String>>,
 }
 

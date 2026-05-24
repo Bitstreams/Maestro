@@ -201,7 +201,7 @@ where
             .open_channel(&destination_public_key, ch.capacity, push)
             .await
             .map_err(|source| StartupError::OpenChannel { alias: channel_alias.clone(), source })?;
-        // Both directions share a daemon-side scid; bind each user alias to it.
+        // Both directions share one daemon-side channel identifier; bind each user alias to it.
         if let Err(e) = aliases.bind_channel(channel_alias, &daemon_identifier) {
             warn!(error = %e, channel = channel_alias, "channel alias binding rejected");
         }

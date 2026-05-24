@@ -398,11 +398,13 @@ impl NodeBackend for Lnd {
         // `channel` is the BOLT 2 channel identifier (what `Lnd::open_channel` returned). LND's per-channel
         // RPC shape is the funding outpoint, so look up via the local channel_identifier → channel_point index.
         let channel_point = self.channel_point_for(channel).await?;
-        let (transaction_identifier, idx) = channel_point.split_once(':').ok_or_else(|| {
-            LndError::BadArgument(format!("LND channel_point {channel_point} not in <txid>:<idx> form"))
+        let (transaction_identifier, output_index) = channel_point.split_once(':').ok_or_else(|| {
+            LndError::BadArgument(format!(
+                "LND channel_point {channel_point} not in <funding_txid>:<output_index> form"
+            ))
         })?;
         let force = matches!(kind, Close::Unilateral);
-        let path = format!("/v1/channels/{transaction_identifier}/{idx}?force={force}");
+        let path = format!("/v1/channels/{transaction_identifier}/{output_index}?force={force}");
 
         // Streaming response; success = non-error first line.
         let response = self
@@ -443,15 +445,17 @@ impl NodeBackend for Lnd {
             return Err(BackendError::Remote("update_policy called with no fields set".into()));
         }
         let channel_point = self.channel_point_for(channel).await?;
-        let (transaction_identifier, idx) = channel_point.split_once(':').ok_or_else(|| {
-            LndError::BadArgument(format!("LND channel_point {channel_point} not in <txid>:<idx> form"))
+        let (transaction_identifier, output_index) = channel_point.split_once(':').ok_or_else(|| {
+            LndError::BadArgument(format!(
+                "LND channel_point {channel_point} not in <funding_txid>:<output_index> form"
+            ))
         })?;
 
         // POST /v1/chanpolicy. We always go per-channel via chan_point.
         let mut body = json!({
             "chan_point": {
                 "funding_txid_str": transaction_identifier,
-                "output_index": idx.parse::<u32>().unwrap_or(0),
+                "output_index": output_index.parse::<u32>().unwrap_or(0),
             }
         });
         let body_obj = body.as_object_mut().unwrap();
@@ -577,15 +581,16 @@ struct AddInvoiceResp {
 
 // --- helpers --------------------------------------------------------------
 
-/// Produce canonical big-endian txid hex from either form LND may return. Wire `funding_txid_bytes` is little-endian
-/// (Bitcoin internal byte order); the conventional display form (and what LND emits in `subscribe_channel_events`'s
-/// `channel_point`) is big-endian. Reversing the LE bytes yields the BE form without pulling in a bitcoin crate.
+/// Produce canonical big-endian funding-transaction-identifier hex from either form LND may return. Wire
+/// `funding_txid_bytes` is little-endian (Bitcoin internal byte order); the conventional display form (and what
+/// LND emits in `subscribe_channel_events`'s `channel_point`) is big-endian. Reversing the LE bytes yields the
+/// BE form without pulling in a bitcoin crate.
 fn format_canonical_txid(str_form: Option<&str>, bytes_form_b64: Option<&str>) -> Result<String, LndError> {
     if let Some(s) = str_form {
         return Ok(s.to_string());
     }
     let Some(b64) = bytes_form_b64 else {
-        return Err(LndError::BadResponse("OpenChannel returned no funding txid".into()));
+        return Err(LndError::BadResponse("OpenChannel returned no funding transaction identifier".into()));
     };
     let mut raw =
         base64_decode(b64).ok_or_else(|| LndError::BadResponse("funding_txid_bytes not valid base64".into()))?;

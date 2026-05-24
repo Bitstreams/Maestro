@@ -190,14 +190,14 @@ async fn fire_one(ctx: ActionContext, source: String, destination: String, amoun
 
     // Build a per-attempt id that pairs Attempted/Invoice/Settled/Failed events. `task_path` is unique per task, `seq`
     // is the per-handler counter (one-shot loop index or Poisson stream index), so the pair is unique within a run.
-    let attempt_id = format!("{}.{}", ctx.task_path, seq);
+    let attempt_identifier = format!("{}.{}", ctx.task_path, seq);
 
     let _ = ctx.events_sender.send(NetworkEvent::PaymentAttempted {
         observer: source.clone(),
         source: source.clone(),
         destination: destination.clone(),
         amount: amount,
-        attempt_id: attempt_id.clone(),
+        attempt_identifier: attempt_identifier.clone(),
     });
 
     let invoice = match destination_backend.new_invoice(amount).await {
@@ -210,7 +210,7 @@ async fn fire_one(ctx: ActionContext, source: String, destination: String, amoun
                 destination: destination.clone(),
                 amount: amount,
                 reason: format!("new_invoice: {e}"),
-                attempt_id: attempt_id.clone(),
+                attempt_identifier: attempt_identifier.clone(),
             });
             return;
         }
@@ -219,7 +219,7 @@ async fn fire_one(ctx: ActionContext, source: String, destination: String, amoun
         observer: destination.clone(),
         destination: destination.clone(),
         amount: amount,
-        attempt_id: attempt_id.clone(),
+        attempt_identifier: attempt_identifier.clone(),
     });
 
     match source_backend.pay_invoice(&invoice).await {
@@ -229,7 +229,7 @@ async fn fire_one(ctx: ActionContext, source: String, destination: String, amoun
                 source: source.clone(),
                 destination: destination.clone(),
                 amount: amount,
-                attempt_id,
+                attempt_identifier,
             });
         }
         Err(e) => {
@@ -240,7 +240,7 @@ async fn fire_one(ctx: ActionContext, source: String, destination: String, amoun
                 destination: destination.clone(),
                 amount: amount,
                 reason: format!("{e}"),
-                attempt_id,
+                attempt_identifier,
             });
         }
     }

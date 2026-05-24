@@ -140,7 +140,7 @@ pub(crate) fn translate(event: &NetworkEvent, aliases: &AliasMap, network: &Netw
         return Vec::new();
     }
 
-    let channel_id = match event {
+    let channel_identifier = match event {
         NetworkEvent::ChannelOpened { channel, .. }
         | NetworkEvent::ChannelClosed { channel, .. }
         | NetworkEvent::BalanceDelta { channel, .. }
@@ -149,7 +149,7 @@ pub(crate) fn translate(event: &NetworkEvent, aliases: &AliasMap, network: &Netw
         _ => return vec![event.clone()],
     };
 
-    let bound = aliases.aliases_of(&channel_id);
+    let bound = aliases.aliases_of(&channel_identifier);
     if bound.is_empty() {
         return vec![event.clone()];
     }
@@ -477,8 +477,9 @@ mod tests {
 
     /// Regression: a daemon-emitted `ChannelOpened` (recognizable by `source == ""`) must be dropped even when
     /// `aliases.aliases_of(channel)` returns empty. Without this, racing daemon notifications create ghost
-    /// `network.channels` entries keyed by the raw daemon identifier (e.g. LND's `<funding_txid>:0` or CLN's
-    /// 32-byte funding txid) before `startup`/`OpenChannel` lands its synthetic alias-keyed record.
+    /// `network.channels` entries keyed by the raw daemon identifier (e.g. LND's `funding_txid:0` channel
+    /// point or CLN's 32-byte BOLT 2 `channel_id`) before `startup`/`OpenChannel` lands its synthetic
+    /// alias-keyed record.
     /// Symptoms downstream: hex-keyed entries in `brier.json`, `distance: null` (orphan endpoint pubkey not in
     /// `network.nodes`), `brier: 0.0` (balance stuck at 0 because `local_channel_balances` can only reach the
     /// alias-keyed entry).

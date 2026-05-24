@@ -110,7 +110,7 @@ run:
           count: 3000
 ```
 
-The two `payment` blocks are independent — different `attempt_id` task prefixes — so the analysis can subset to `measurement`'s task name and ignore warm-up traffic.
+The two `payment` blocks are independent — different `attempt_identifier` task prefixes — so the analysis can subset to `measurement`'s task name and ignore warm-up traffic.
 
 ---
 
@@ -205,7 +205,7 @@ run:
           rate: 2 per 1s
 ```
 
-Each task's `attempt_id` carries the task name; analysis groups by task. Equalize `rate` and `amount` distribution; if you also want equal *attempt count*, add `count` and drop `stop.after`.
+Each task's `attempt_identifier` carries the task name; analysis groups by task. Equalize `rate` and `amount` distribution; if you also want equal *attempt count*, add `count` and drop `stop.after`.
 
 ---
 

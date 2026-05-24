@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Default)]
-pub(crate) struct ChannelIdResolver {
+pub(crate) struct ChannelIdentifierResolver {
     /// any-shape → canonical (channel_id from `fundchannel`).
     map: Mutex<HashMap<String, String>>,
     /// True iff the bookkeeper plugin is loaded on this observer's daemon. Set once at startup; read on every
@@ -21,7 +21,7 @@ pub(crate) struct ChannelIdResolver {
     bookkeeper_active: AtomicBool,
 }
 
-impl ChannelIdResolver {
+impl ChannelIdentifierResolver {
     pub fn new() -> Self {
         Self::default()
     }
@@ -34,7 +34,7 @@ impl ChannelIdResolver {
         g.insert(alternate.to_string(), canonical.to_string());
     }
 
-    /// Translate an identifier of any known shape into the canonical channel_id. If we don't know the mapping,
+    /// Translate an identifier of any known shape into the canonical `channel_id`. If we don't know the mapping,
     /// returns the input unchanged — the engine will then silently drop the event, and the next reconciliation
     /// query will catch up.
     pub fn resolve(&self, identifier: &str) -> String {
@@ -59,13 +59,13 @@ mod tests {
 
     #[test]
     fn unknown_passes_through_unchanged() {
-        let r = ChannelIdResolver::new();
+        let r = ChannelIdentifierResolver::new();
         assert_eq!(r.resolve("103x2x1"), "103x2x1");
     }
 
     #[test]
     fn recorded_pair_resolves_in_both_directions() {
-        let r = ChannelIdResolver::new();
+        let r = ChannelIdentifierResolver::new();
         r.record("103x2x1", "deadbeef-channel-id");
         assert_eq!(r.resolve("103x2x1"), "deadbeef-channel-id");
         // The canonical resolves to itself.
@@ -74,7 +74,7 @@ mod tests {
 
     #[test]
     fn multiple_alternates_per_canonical() {
-        let r = ChannelIdResolver::new();
+        let r = ChannelIdentifierResolver::new();
         let canonical = "deadbeef-channel-id";
         r.record("103x2x1", canonical);
         r.record("alt-form-2", canonical);

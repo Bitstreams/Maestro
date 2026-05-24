@@ -65,14 +65,14 @@ pub enum NetworkEvent {
         path: String,
     },
     // ---- Action-side: payment lifecycle (synthesized by `Payment` handler) ---------------------------------------------
-    /// `pay_invoice` is about to be dispatched. Pair with `PaymentSettled`/`PaymentFailed` via `attempt_id` for end-to-end
+    /// `pay_invoice` is about to be dispatched. Pair with `PaymentSettled`/`PaymentFailed` via `attempt_identifier` for end-to-end
     /// latency. `observer` is the source's alias.
     PaymentAttempted {
         observer: String,
         source: String,
         destination: String,
         amount: u64,
-        attempt_id: String,
+        attempt_identifier: String,
     },
     /// `pay_invoice` returned Ok.
     PaymentSettled {
@@ -80,7 +80,7 @@ pub enum NetworkEvent {
         source: String,
         destination: String,
         amount: u64,
-        attempt_id: String,
+        attempt_identifier: String,
     },
     /// `pay_invoice` returned Err. `reason` is the backend's error string (NO_ROUTE, INSUFFICIENT_BALANCE, etc.).
     PaymentFailed {
@@ -89,14 +89,14 @@ pub enum NetworkEvent {
         destination: String,
         amount: u64,
         reason: String,
-        attempt_id: String,
+        attempt_identifier: String,
     },
     /// Destination's `new_invoice` returned Ok. Symmetric to `PaymentAttempted`; `observer` is the destination.
     InvoiceCreated {
         observer: String,
         destination: String,
         amount: u64,
-        attempt_id: String,
+        attempt_identifier: String,
     },
     // ---- Engine-side: experiment + task lifecycle (synthesized by engine/scheduler) ------------------------------------
     /// Engine is fully initialized and tasks are about to be dispatched. `observer` is the sentinel `"engine"`.

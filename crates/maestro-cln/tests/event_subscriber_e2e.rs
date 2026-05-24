@@ -213,7 +213,7 @@ async fn rejects_bad_rune() {
 #[tokio::test]
 async fn initial_reconciliation_emits_balance_set_per_channel() {
     // listpeerchannels has two channels; transport must emit two BalanceSet events at subscription start.
-    // The implementation reads `channel_id` (CLN's funding-txid-hash), not `short_channel_id` — see
+    // The implementation reads `channel_id` (CLN's funding-outpoint hash), not `short_channel_id` — see
     // `list_peer_channels` in src/events/transport.rs.
     let lpc = Arc::new(Mutex::new(Some(
         r#"{"channels":[

@@ -52,7 +52,7 @@ Catalog of what each `kind` means in research terms, not how it's produced. Prod
 | `balance_delta` | Signed change to outbound liquidity at `observer`'s side of `channel`. Carries `event_identifier` (CLN-side dedup key); use it to dedupe if you replay. |
 | `balance_set` | Absolute outbound liquidity. Emitted on subscription startup and on reconciliation (SPEC §11.4). If you need an absolute balance trajectory, this is your anchor. |
 | `policy_changed` | Reserved but not currently emitted (SPEC §15, open item 1). Treat as absent. |
-| `payment_attempted` → (`payment_settled` \| `payment_failed`) | One pair per attempt. Join on `attempt_id` (format: `run.tasks.<task>.<index>`). |
+| `payment_attempted` → (`payment_settled` \| `payment_failed`) | One pair per attempt. Join on `attempt_identifier` (format: `run.tasks.<task>.<index>`). |
 | `invoice_created` | Precedes the attempt. Indicates the destination minted an invoice for that attempt. |
 | `payment_failed.reason` | Free-text, backend-specific string. Not a closed enum. Categorize by substring match. |
 | `payment_settled.amount` | Settled amount, **not** amount + fees. Fees from `pay_invoice` are dropped at the event boundary; the trait return is the only source. |
@@ -101,14 +101,14 @@ jq -s '
 ' $EVENTS
 ```
 
-**Payment latency** (attempted → settled, by `attempt_id`):
+**Payment latency** (attempted → settled, by `attempt_identifier`):
 
 ```bash
 jq -s '
   map(select(.kind | IN("payment_attempted","payment_settled")))
-  | group_by(.attempt_id)
+  | group_by(.attempt_identifier)
   | map(select(length == 2))
-  | map({attempt_id: .[0].attempt_id,
+  | map({attempt_identifier: .[0].attempt_identifier,
          latency: ((map(select(.kind == "payment_settled"))[0].timestamp) -
                    (map(select(.kind == "payment_attempted"))[0].timestamp))})
 ' $EVENTS
@@ -280,4 +280,4 @@ The strict inequality matters at the boundary. If you re-derive Brier from belie
 
 **Snapshot mix instability.** Brier kind distribution depends on the topology and on each observer's gossip view at capture time. If you take snapshots before and after a topology mutation, the kind mix shifts. Always report `(matched_count, phantom_count, unknown_count)` alongside any aggregate Brier number.
 
-**`attempt_id` is engine-side.** The format `run.tasks.<task>.<index>` is stable for a single run but not across runs. Don't use it as a primary key in cross-run analyses; join on `(run_id, attempt_id)` if pooling.
+**`attempt_identifier` is engine-side.** The format `run.tasks.<task>.<index>` is stable for a single run but not across runs. Don't use it as a primary key in cross-run analyses; join on `(run_id, attempt_identifier)` if pooling.

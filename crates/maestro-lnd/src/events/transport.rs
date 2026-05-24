@@ -43,9 +43,9 @@ pub async fn spawn(
 ) -> Result<(mpsc::Receiver<NetworkEvent>, mpsc::Sender<()>), TransportError> {
     let (tx, rx) = mpsc::channel(buffer);
 
-    // chan_id → channel_point resolver, shared between reconcile (which populates it from `/v1/channels`) and
-    // the channel-event mapper / htlc tracker (which translate chan_id-keyed payloads to channel_point at emit
-    // time).
+    // `chan_id` → `channel_point` resolver, shared between reconcile (which populates it from `/v1/channels`)
+    // and the channel-event mapper / htlc tracker (which translate `chan_id`-keyed payloads to `channel_point`
+    // at emit time).
     let resolver = Arc::new(ChannelIdResolver::new());
 
     // In-flight HTLC cache, populated by `forward_event` and drained by `settle_event` to emit signed

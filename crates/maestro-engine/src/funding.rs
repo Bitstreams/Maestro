@@ -36,7 +36,7 @@ pub fn target_msat(capacity_msat: u64, params: &FundingParams) -> u64 {
     scaled.max(params.floor)
 }
 
-/// Caller computes the deficit. Returns the broadcast txid; mining is the caller's job.
+/// Caller computes the deficit. Returns the broadcast transaction identifier; mining is the caller's job.
 pub async fn top_up(
     alias: &str,
     backend: &Arc<dyn NodeBackend>,
@@ -46,7 +46,7 @@ pub async fn top_up(
     let address = backend.new_address().await?;
     info!(alias, amount, %address, "funding node from settlement");
     let transaction_identifier = settlement.send_to_address(&address, amount).await?;
-    info!(alias, txid = %transaction_identifier.0, "funding tx broadcast");
+    info!(alias, transaction_identifier = %transaction_identifier.0, "funding tx broadcast");
     Ok(transaction_identifier)
 }
 

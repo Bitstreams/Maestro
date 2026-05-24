@@ -1,8 +1,8 @@
 //! Bidirectional alias map: user-facing names (`alice`, `ab_f`) ↔ daemon-side identifiers. See `docs/SPEC.md` §9.
 //!
-//! Nodes are 1:1. Channels are 1-to-many inbound: both directional `Channel` records of one Lightning channel share
-//! an scid, so one channel_identifier maps to two aliases. `Arc<RwLock>`-synchronized, cheap to clone. Lock-poison
-//! propagates via `.expect`.
+//! Nodes are 1:1. Channels are 1-to-many inbound: both directional `Channel` records of one Lightning channel
+//! share one channel_identifier, so it maps to two aliases. `Arc<RwLock>`-synchronized, cheap to clone.
+//! Lock-poison propagates via `.expect`.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
@@ -21,9 +21,9 @@ struct Inner {
     /// alias → channel_identifier. "What channel_identifier do I send for this channel?" One alias has at most one
     /// outbound channel_identifier (set at open time).
     channel_outbound: HashMap<String, String>,
-    /// channel_identifier → aliases the daemon may key inbound events with. Up to two aliases per scid (the
-    /// directional pair). One alias can appear under multiple channel_identifier keys (e.g. LND's `chan_id` and
-    /// the funding-txid hash both pointing at the same alias).
+    /// channel_identifier → aliases the daemon may key inbound events with. Up to two aliases per channel
+    /// (the directional pair). One alias can appear under multiple channel_identifier keys (e.g. LND's
+    /// `chan_id` and the funding-outpoint hash both pointing at the same alias).
     channel_inbound: HashMap<String, HashSet<String>>,
 }
 
@@ -176,8 +176,8 @@ mod tests {
 
     #[test]
     fn two_aliases_can_bind_same_channel_identifier() {
-        // The two directional `Channel` records of one Lightning channel share an scid — one
-        // channel_identifier, two aliases.
+        // The two directional `Channel` records of one Lightning channel share one channel_identifier —
+        // so two aliases.
         let m = AliasMap::new();
         m.bind_channel("ab_f", "100x1x0").unwrap();
         m.bind_channel("ab_b", "100x1x0").unwrap();

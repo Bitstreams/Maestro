@@ -22,13 +22,14 @@ pub(crate) enum HtlcKind {
 #[derive(Debug, Clone)]
 pub(crate) struct InFlight {
     pub kind: HtlcKind,
-    /// chan_id (the form LND emits) for the inbound leg. Translated to channel_point at emit time.
+    /// LND's `chan_id` (the form events arrive in) for the inbound leg. Translated to `channel_point` at emit
+    /// time.
     pub incoming_channel: String,
-    /// chan_id for the outbound leg.
+    /// LND's `chan_id` for the outbound leg.
     pub outgoing_channel: String,
     pub incoming_amt_msat: u64,
     pub outgoing_amt_msat: u64,
-    /// `incoming_htlc_id` — half of the `(incoming_channel, incoming_htlc_id)` cache key.
+    /// LND's `incoming_htlc_id` wire field — half of the `(incoming_channel, incoming_htlc_id)` cache key.
     pub incoming_htlc_id: String,
 }
 

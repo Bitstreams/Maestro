@@ -12,11 +12,11 @@
 //! `invoice_payment`/`sendpay_*` are ignored: `coin_movement` covers them when bookkeeper is on; without bookkeeper
 //! they'd duplicate `forward_event`'s incomplete picture.
 
-use crate::events::resolver::ChannelIdResolver;
+use crate::events::resolver::ChannelIdentifierResolver;
 use maestro_types::NetworkEvent;
 use serde_json::Value;
 
-pub fn map(observer: &str, name: &str, payload: &Value, resolver: &ChannelIdResolver) -> Vec<NetworkEvent> {
+pub fn map(observer: &str, name: &str, payload: &Value, resolver: &ChannelIdentifierResolver) -> Vec<NetworkEvent> {
     match name {
         "connect" => map_connect(observer, payload),
         "disconnect" => map_disconnect(observer, payload),
@@ -54,19 +54,19 @@ fn map_disconnect(observer: &str, payload: &Value) -> Vec<NetworkEvent> {
     vec![NetworkEvent::PeerDisconnected { observer: observer.to_string(), peer: peer.to_string() }]
 }
 
-fn map_channel_opened(observer: &str, payload: &Value, resolver: &ChannelIdResolver) -> Vec<NetworkEvent> {
+fn map_channel_opened(observer: &str, payload: &Value, resolver: &ChannelIdentifierResolver) -> Vec<NetworkEvent> {
     let peer = payload.get("id").and_then(Value::as_str);
-    let channel_id = payload.get("channel_id").and_then(Value::as_str);
-    let funding_txid = payload.get("funding_txid").and_then(Value::as_str);
+    let channel_identifier = payload.get("channel_id").and_then(Value::as_str);
+    let funding_transaction_identifier = payload.get("funding_txid").and_then(Value::as_str);
     // Learn any identifier-pair the payload exposes. CLN's notification typically carries `channel_id`
     // (canonical, what `fundchannel` returned and what the engine bound) plus `funding_txid`, and sometimes
     // `short_channel_id` once gossip has confirmed.
-    if let Some(cid) = channel_id {
-        if let Some(scid) = payload.get("short_channel_id").and_then(Value::as_str) {
-            resolver.record(scid, cid);
+    if let Some(channel_identifier) = channel_identifier {
+        if let Some(short_channel_identifier) = payload.get("short_channel_id").and_then(Value::as_str) {
+            resolver.record(short_channel_identifier, channel_identifier);
         }
-        if let Some(txid) = funding_txid {
-            resolver.record(txid, cid);
+        if let Some(funding_transaction_identifier) = funding_transaction_identifier {
+            resolver.record(funding_transaction_identifier, channel_identifier);
         }
     }
     let capacity =
@@ -78,13 +78,13 @@ fn map_channel_opened(observer: &str, payload: &Value, resolver: &ChannelIdResol
                 .and_then(parse_msat_string)
         });
 
-    // Prefer the canonical channel_id (matches the alias map). Fall back to funding_txid resolved through the
-    // cache, then to the raw funding_txid as a last resort. Either way, the engine's `translate()` then maps
-    // this to the bound user alias and drops the event (ChannelOpened from a daemon is already covered by the
-    // synthetic event bring-up emits with full source/destination).
-    let identifier = channel_id
+    // Prefer the canonical `channel_id` (matches the alias map). Fall back to `funding_txid` resolved
+    // through the cache, then to the raw `funding_txid` as a last resort. Either way, the engine's
+    // `translate()` then maps this to the bound user alias and drops the event (ChannelOpened from a daemon
+    // is already covered by the synthetic event bring-up emits with full source/destination).
+    let identifier = channel_identifier
         .map(str::to_string)
-        .or_else(|| funding_txid.map(|t| resolver.resolve(t)));
+        .or_else(|| funding_transaction_identifier.map(|t| resolver.resolve(t)));
     let (Some(peer), Some(identifier), Some(capacity)) = (peer, identifier, capacity) else {
         return Vec::new();
     };
@@ -99,14 +99,14 @@ fn map_channel_opened(observer: &str, payload: &Value, resolver: &ChannelIdResol
     }]
 }
 
-fn map_channel_state_changed(observer: &str, payload: &Value, resolver: &ChannelIdResolver) -> Vec<NetworkEvent> {
-    // Learn the (scid → channel_id) mapping whenever both are present, regardless of state. This is the most
-    // reliable population path for the resolver: every channel passes through CHANNELD_NORMAL (and later states)
-    // and the payload then carries both identifiers.
-    if let (Some(scid), Some(cid)) =
+fn map_channel_state_changed(observer: &str, payload: &Value, resolver: &ChannelIdentifierResolver) -> Vec<NetworkEvent> {
+    // Cache the alternate-shape → canonical mapping whenever the payload carries both identifiers, regardless
+    // of state. This is the most reliable population path for the resolver: every channel passes through
+    // CHANNELD_NORMAL (and later states) and the payload then carries both shapes.
+    if let (Some(short_channel_identifier), Some(channel_identifier)) =
         (payload.get("short_channel_id").and_then(Value::as_str), payload.get("channel_id").and_then(Value::as_str))
     {
-        resolver.record(scid, cid);
+        resolver.record(short_channel_identifier, channel_identifier);
     }
 
     let Some(new_state) = payload.get("new_state").and_then(Value::as_str) else {
@@ -117,7 +117,8 @@ fn map_channel_state_changed(observer: &str, payload: &Value, resolver: &Channel
         return Vec::new();
     }
 
-    // Prefer channel_id (canonical, what we bound). Fall back to short_channel_id resolved through the cache.
+    // Prefer the channel identifier (canonical, what we bound). Fall back to `short_channel_id` resolved
+    // through the cache.
     let identifier = payload
         .get("channel_id")
         .and_then(Value::as_str)
@@ -149,7 +150,7 @@ fn map_block_added(observer: &str, payload: &Value) -> Vec<NetworkEvent> {
 ///  "in_msat": 100001001, "out_msat": 100000000, "fee_msat": 1001,
 ///  "status": "settled", "resolved_time": 1560696342.556 }
 /// ```
-fn map_forward_event(observer: &str, payload: &Value, resolver: &ChannelIdResolver) -> Vec<NetworkEvent> {
+fn map_forward_event(observer: &str, payload: &Value, resolver: &ChannelIdentifierResolver) -> Vec<NetworkEvent> {
     // CLN sometimes wraps under the event name, sometimes not.
     let inner = payload.get("forward_event").unwrap_or(payload);
 
@@ -169,8 +170,8 @@ fn map_forward_event(observer: &str, payload: &Value, resolver: &ChannelIdResolv
         return Vec::new();
     };
 
-    // CLN's forward_event keys channels by short_channel_id, but the engine bound channel_id at open. Translate
-    // before emitting so the alias map resolves cleanly.
+    // CLN's `forward_event` keys channels by `short_channel_id`, but the engine bound the channel identifier
+    // at open. Translate before emitting so the alias map resolves cleanly.
     let in_ch = resolver.resolve(in_ch);
     let out_ch = resolver.resolve(out_ch);
 
@@ -192,7 +193,7 @@ fn map_forward_event(observer: &str, payload: &Value, resolver: &ChannelIdResolv
 ///  "credit_msat": 1000, "debit_msat": 0, "primary_tag": "routed",
 ///  "timestamp": 1700000000 }
 /// ```
-fn map_coin_movement(observer: &str, payload: &Value, resolver: &ChannelIdResolver) -> Vec<NetworkEvent> {
+fn map_coin_movement(observer: &str, payload: &Value, resolver: &ChannelIdentifierResolver) -> Vec<NetworkEvent> {
     let kind = payload.get("type").and_then(Value::as_str);
     if kind != Some("channel_mvt") {
         return Vec::new();
@@ -201,7 +202,8 @@ fn map_coin_movement(observer: &str, payload: &Value, resolver: &ChannelIdResolv
     let Some(account) = payload.get("account_id").and_then(Value::as_str) else {
         return Vec::new();
     };
-    // `account_id` may be the scid or the channel_id depending on CLN's state. Normalize to canonical channel_id.
+    // `account_id` may be the scid or the channel identifier depending on CLN's state. Normalize to the
+    // canonical channel identifier.
     let account = resolver.resolve(account);
     let credit = msat_field(payload.get("credit_msat")).unwrap_or(0);
     let debit = msat_field(payload.get("debit_msat")).unwrap_or(0);
@@ -230,19 +232,20 @@ mod tests {
     use serde_json::json;
 
     /// Test helper: most tests don't care about resolver behavior — they pass an empty one so any identifier
-    /// passes through unchanged. The few tests that exercise the scid → channel_id translation construct their
-    /// own resolver with pre-recorded mappings.
+    /// passes through unchanged. The few tests that exercise the `short_channel_id` → channel-identifier
+    /// translation
+    /// construct their own resolver with pre-recorded mappings.
     ///
     /// Default has `bookkeeper_active = false`, which exercises the `forward_event` path. Tests that probe
     /// `coin_movement` behavior use [`bookkeeper_on_resolver`] instead.
-    fn empty_resolver() -> ChannelIdResolver {
-        ChannelIdResolver::new()
+    fn empty_resolver() -> ChannelIdentifierResolver {
+        ChannelIdentifierResolver::new()
     }
 
     /// Test helper for tests that exercise the `coin_movement` path — flips `bookkeeper_active` to true so the
     /// gate in `map` lets the dispatch through.
-    fn bookkeeper_on_resolver() -> ChannelIdResolver {
-        let r = ChannelIdResolver::new();
+    fn bookkeeper_on_resolver() -> ChannelIdentifierResolver {
+        let r = ChannelIdentifierResolver::new();
         r.set_bookkeeper_active(true);
         r
     }
@@ -272,7 +275,7 @@ mod tests {
     #[test]
     fn channel_opened_prefers_channel_id_over_funding_txid() {
         // Modern CLN includes both. The engine's AliasMap is bound to channel_id (what `fundchannel` returned),
-        // so the event must key on channel_id or it'll create a ghost record in Network.
+        // so the event must key on `channel_id` or it'll create a ghost record in Network.
         let p = json!({
             "id": "03peer",
             "funding_msat": 1_000_000_u64,
@@ -292,7 +295,7 @@ mod tests {
 
     #[test]
     fn channel_opened_falls_back_to_funding_txid_when_channel_id_absent() {
-        // Older CLN payloads omit channel_id at open time. Without a resolver hit, we have to use funding_txid
+        // Older CLN payloads omit `channel_id` at open time. Without a resolver hit, we have to use `funding_txid`
         // and accept the engine will treat it as unresolved.
         let p = json!({
             "id": "03peer",
@@ -312,9 +315,9 @@ mod tests {
 
     #[test]
     fn channel_opened_resolves_funding_txid_via_cache_when_channel_id_absent() {
-        // funding_txid alone in payload, but resolver already knows the (funding_txid → channel_id) mapping
-        // from an earlier event. Must emit keyed by channel_id.
-        let r = ChannelIdResolver::new();
+        // `funding_txid` alone in payload, but resolver already knows the (`funding_txid` → `channel_id`)
+        // mapping from an earlier event. Must emit keyed by `channel_id`.
+        let r = ChannelIdentifierResolver::new();
         r.record("deadbeef", "cafebabecafebabecafebabecafebabecafebabecafebabecafebabecafebabe");
         let p = json!({
             "id": "03peer",
@@ -332,8 +335,9 @@ mod tests {
 
     #[test]
     fn channel_opened_records_txid_to_channel_id_mapping_for_future_events() {
-        // After a channel_opened with both ids, a later forward_event keyed by funding_txid should resolve.
-        let r = ChannelIdResolver::new();
+        // After a `channel_opened` with both identifiers, a later `forward_event` keyed by `funding_txid`
+        // should resolve.
+        let r = ChannelIdentifierResolver::new();
         let p = json!({
             "id": "03peer",
             "funding_msat": 1_000_000_u64,

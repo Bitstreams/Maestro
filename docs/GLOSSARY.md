@@ -88,7 +88,7 @@ Definitions for vocabulary used in the SPEC and the other docs. Grouped by famil
 
 **settle deadline.** The 30-second per-node wallet-balance poll timeout during bring-up funding. Non-fatal on timeout. SPEC §10.3.
 
-**attempt_id.** Identifier on payment-lifecycle events. Format: `run.tasks.<task_name>.<index>`. Stable within a run, not across runs. See [`ANALYSIS.md`](ANALYSIS.md) §4.
+**attempt_identifier.** Identifier on payment-lifecycle events. Format: `run.tasks.<task_name>.<index>`. Stable within a run, not across runs. See [`ANALYSIS.md`](ANALYSIS.md) §4.
 
 **bring-up.** The engine phase between `ExperimentStarted` and `BringUpComplete`. Provisions every node, funds sources, connects peers, opens channels, mines confirmations, pushes initial policies. SPEC §10.3.
 

@@ -5,7 +5,7 @@
 //! (otherwise forwards get double-counted). Error → only `forward_event` fires for forwards; end-node sends/receives
 //! show up only via periodic `BalanceSet` reconciliations.
 
-use crate::events::resolver::ChannelIdResolver;
+use crate::events::resolver::ChannelIdentifierResolver;
 use crate::events::{engine_io, mapper, socket_io};
 use crate::http::HttpClient;
 use futures::{SinkExt, StreamExt};
@@ -94,7 +94,7 @@ async fn run(
     http: HttpClient,
     mut reconcile_receiver: mpsc::Receiver<()>,
 ) -> Result<(), TransportError> {
-    let resolver = Arc::new(ChannelIdResolver::new());
+    let resolver = Arc::new(ChannelIdentifierResolver::new());
     // engine.io OPEN
     let open = recv_text(&mut ws).await?;
     let packet = engine_io::parse(&open)?;
@@ -113,8 +113,9 @@ async fn run(
     let connect_frame = engine_io::encode_message(socket_io::encode_connect());
     ws.send(Message::Text(connect_frame)).await.map_err(|e| TransportError::WebSocket(e.to_string()))?;
 
-    // Initial BalanceSet for every channel — engine needs ground truth. Also populates the resolver with every
-    // (short_channel_id ↔ channel_id) pair listpeerchannels knows about, so subsequent forward_events resolve.
+    // Initial BalanceSet for every channel — engine needs ground truth. Also populates the resolver with the
+    // alternate-shape ↔ canonical pair for every channel `listpeerchannels` knows about, so subsequent
+    // `forward_event`s resolve.
     if let Err(e) = emit_reconciliation(&http, &observer, &tx, &resolver).await {
         tracing::warn!(error = %e, "initial reconciliation failed; engine starts with no balance state");
     }
@@ -209,7 +210,7 @@ async fn handle_engine_frame(
     observer: &str,
     ws: &mut WsStream,
     tx: &mpsc::Sender<NetworkEvent>,
-    resolver: &ChannelIdResolver,
+    resolver: &ChannelIdentifierResolver,
 ) -> Result<(), TransportError> {
     let packet = engine_io::parse(frame)?;
     match packet {
@@ -272,12 +273,12 @@ fn unwrap_clnrest_envelope(name: &str, payload: serde_json::Value) -> (String, s
 }
 
 /// Emit one `BalanceSet` per channel from `listpeerchannels` and populate `resolver` with every observed
-/// (short_channel_id ↔ channel_id) pair.
+/// alternate-shape ↔ canonical pair.
 async fn emit_reconciliation(
     http: &HttpClient,
     observer: &str,
     tx: &mpsc::Sender<NetworkEvent>,
-    resolver: &ChannelIdResolver,
+    resolver: &ChannelIdentifierResolver,
 ) -> Result<(), crate::http::HttpError> {
     let snapshot = list_peer_channels(http).await?;
     for entry in snapshot {
@@ -298,10 +299,10 @@ async fn emit_reconciliation(
 
 #[derive(Debug)]
 pub(crate) struct ChannelEntry {
-    /// CLN's funding-txid-hash channel identifier — what `fundchannel` returns and what the alias map is keyed on.
+    /// CLN's `channel_id` (funding-txid-hash) — what `fundchannel` returns and what the alias map is keyed on.
     /// Stable from open, present pre- and post-confirmation.
     pub channel_id: String,
-    /// BOLT-spec scid (`100x1x0`). Assigned post-gossip; may be absent for newly-opened channels.
+    /// BOLT 7 `short_channel_id` (`100x1x0`). Assigned post-gossip; may be absent for newly-opened channels.
     pub short_channel_id: Option<String>,
     pub balance: u64,
 }

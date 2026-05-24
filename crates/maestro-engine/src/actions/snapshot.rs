@@ -133,11 +133,11 @@ fn compute_brier_by_observer(network: &Network, beliefs: &HashMap<String, Channe
         let distances = adjacency.bfs_from(observer_alias);
         let mut per_channel: HashMap<String, EdgeBrier> = HashMap::new();
 
-        let channel_ids: HashSet<&str> =
+        let channel_identifiers: HashSet<&str> =
             network.channels.keys().chain(observer_beliefs.keys()).map(String::as_str).collect();
 
-        for channel_id in channel_ids {
-            let ground_truth = network.channels.get(channel_id);
+        for channel_identifier in channel_identifiers {
+            let ground_truth = network.channels.get(channel_identifier);
             // Self-channels: observer knows those balances exactly; out of scope.
             if let Some(c) = ground_truth
                 && (c.source == *observer_alias || c.destination == *observer_alias)
@@ -145,10 +145,10 @@ fn compute_brier_by_observer(network: &Network, beliefs: &HashMap<String, Channe
                 continue;
             }
             // Treat empty curves as "no belief" — the backend produced a slot with no samples.
-            let belief = observer_beliefs.get(channel_id).filter(|v| !v.is_empty());
+            let belief = observer_beliefs.get(channel_identifier).filter(|v| !v.is_empty());
             let Some((brier, kind)) = brier_for_edge(belief, ground_truth) else { continue };
             per_channel.insert(
-                channel_id.to_string(),
+                channel_identifier.to_string(),
                 EdgeBrier { brier, distance: distance_to_edge(ground_truth, &distances), kind },
             );
         }

@@ -18,8 +18,8 @@ pub struct Adjacency<'a> {
 impl<'a> Adjacency<'a> {
     pub fn build(network: &'a Network) -> Self {
         let mut neighbors: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
-        for node_id in network.nodes.keys() {
-            neighbors.entry(node_id.as_str()).or_default();
+        for node_identifier in network.nodes.keys() {
+            neighbors.entry(node_identifier.as_str()).or_default();
         }
         for channel in network.channels.values() {
             neighbors.entry(channel.source.as_str()).or_default().push(channel.destination.as_str());

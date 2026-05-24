@@ -60,22 +60,24 @@ fn map_channel_event(observer: &str, payload: &Value, resolver: &ChannelIdResolv
 
 fn map_open_channel(observer: &str, channel: Option<&Value>, resolver: &ChannelIdResolver) -> Vec<NetworkEvent> {
     let Some(c) = channel else { return Vec::new() };
-    // chan_id (string-uint64), remote_pubkey (hex), capacity (string-sat).
-    let chan_id = c.get("chan_id").and_then(Value::as_str);
+    // `chan_id` (string-uint64), `remote_pubkey` (hex), `capacity` (string-sat).
+    let short_channel_identifier = c.get("chan_id").and_then(Value::as_str);
     let channel_point = c.get("channel_point").and_then(Value::as_str);
     let peer = c.get("remote_pubkey").and_then(Value::as_str);
     let capacity_sat =
         c.get("capacity").and_then(|v| v.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v.as_u64()));
 
-    // Learn the (chan_id ↔ channel_point) mapping if both are present.
-    if let (Some(chan_id), Some(channel_point)) = (chan_id, channel_point) {
-        resolver.record(chan_id, channel_point);
+    // Learn the (LND `chan_id` ↔ `channel_point`) mapping if both are present.
+    if let (Some(short_channel_identifier), Some(channel_point)) = (short_channel_identifier, channel_point) {
+        resolver.record(short_channel_identifier, channel_point);
     }
 
-    // Resolve to channel_point (canonical funding outpoint), then derive the BOLT 2 channel identifier — the
+    // Resolve to `channel_point` (canonical funding outpoint), then derive the BOLT 2 `channel_id` — the
     // cross-backend shape the engine's AliasMap is keyed by. Emitting any other shape would force-leak the
     // daemon's native identifier into events.jsonl.
-    let outpoint = channel_point.map(str::to_string).or_else(|| chan_id.map(|c| resolver.resolve(c)));
+    let outpoint = channel_point
+        .map(str::to_string)
+        .or_else(|| short_channel_identifier.map(|s| resolver.resolve(s)));
 
     let (Some(outpoint), Some(peer), Some(capacity_sat)) = (outpoint, peer, capacity_sat) else {
         return Vec::new();
@@ -94,7 +96,7 @@ fn map_open_channel(observer: &str, channel: Option<&Value>, resolver: &ChannelI
 
 fn map_closed_channel(observer: &str, summary: Option<&Value>, resolver: &ChannelIdResolver) -> Vec<NetworkEvent> {
     let Some(s) = summary else { return Vec::new() };
-    // Prefer channel_point (canonical). Fall back to chan_id resolved via the cache.
+    // Prefer `channel_point` (canonical). Fall back to LND's `chan_id` resolved via the cache.
     let outpoint = s
         .get("channel_point")
         .and_then(Value::as_str)
@@ -165,7 +167,7 @@ pub(crate) fn map_htlc_event(
     tracker: &HtlcTracker,
 ) -> Vec<NetworkEvent> {
     let incoming_channel = payload.get("incoming_channel_id").and_then(Value::as_str);
-    let incoming_htlc_id = payload.get("incoming_htlc_id").and_then(Value::as_str);
+    let incoming_htlc_identifier = payload.get("incoming_htlc_id").and_then(Value::as_str);
     let outgoing_channel = payload.get("outgoing_channel_id").and_then(Value::as_str);
     let kind = match payload.get("event_type").and_then(Value::as_str).unwrap_or("") {
         "SEND" => HtlcKind::Send,
@@ -177,8 +179,8 @@ pub(crate) fn map_htlc_event(
     if let Some(info) = payload.get("forward_event").and_then(|fe| fe.get("info")) {
         let in_amt = parse_msat(info.get("incoming_amt_msat"));
         let out_amt = parse_msat(info.get("outgoing_amt_msat"));
-        let (Some(in_ch), Some(in_id), Some(out_ch), Some(in_amt), Some(out_amt)) =
-            (incoming_channel, incoming_htlc_id, outgoing_channel, in_amt, out_amt)
+        let (Some(in_ch), Some(incoming_htlc_identifier), Some(out_ch), Some(in_amt), Some(out_amt)) =
+            (incoming_channel, incoming_htlc_identifier, outgoing_channel, in_amt, out_amt)
         else {
             return Vec::new();
         };
@@ -188,26 +190,30 @@ pub(crate) fn map_htlc_event(
             outgoing_channel: out_ch.to_string(),
             incoming_amt_msat: in_amt,
             outgoing_amt_msat: out_amt,
-            incoming_htlc_id: in_id.to_string(),
+            incoming_htlc_id: incoming_htlc_identifier.to_string(),
         });
         return Vec::new();
     }
 
     if payload.get("settle_event").is_some() {
-        let (Some(in_ch), Some(in_id)) = (incoming_channel, incoming_htlc_id) else {
+        let (Some(in_ch), Some(incoming_htlc_identifier)) = (incoming_channel, incoming_htlc_identifier) else {
             return Vec::new();
         };
-        let Some(in_flight) = tracker.settle(in_ch, in_id) else {
+        let Some(in_flight) = tracker.settle(in_ch, incoming_htlc_identifier) else {
             // Missed forward_event. Reconcile will fix; drop silently.
-            tracing::debug!(in_ch, in_id, "settle_event without cached forward — relying on reconcile");
+            tracing::debug!(
+                in_ch,
+                incoming_htlc_identifier,
+                "settle_event without cached forward — relying on reconcile"
+            );
             return Vec::new();
         };
         return emit_deltas(observer, &in_flight, resolver);
     }
 
     if payload.get("link_fail_event").is_some() || payload.get("forward_fail_event").is_some() {
-        if let (Some(in_ch), Some(in_id)) = (incoming_channel, incoming_htlc_id) {
-            tracker.drop_failed(in_ch, in_id);
+        if let (Some(in_ch), Some(incoming_htlc_identifier)) = (incoming_channel, incoming_htlc_identifier) {
+            tracker.drop_failed(in_ch, incoming_htlc_identifier);
         }
         return Vec::new();
     }
@@ -216,8 +222,8 @@ pub(crate) fn map_htlc_event(
 }
 
 fn emit_deltas(observer: &str, in_flight: &InFlight, resolver: &ChannelIdResolver) -> Vec<NetworkEvent> {
-    // Resolver translates LND's `chan_id` (event-side) to channel_point (funding outpoint), then we derive the
-    // BOLT 2 channel_id for the cross-backend handle.
+    // Resolver translates LND's `chan_id` (event-side) to `channel_point` (funding outpoint), then we derive
+    // the BOLT 2 `channel_id` for the cross-backend identifier.
     let in_ch = channel_field_from_outpoint(&resolver.resolve(&in_flight.incoming_channel));
     let out_ch = channel_field_from_outpoint(&resolver.resolve(&in_flight.outgoing_channel));
     let in_delta = i64::try_from(in_flight.incoming_amt_msat).unwrap_or(i64::MAX);
@@ -291,8 +297,9 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// Most mapper tests don't care about chan_id translation — they pass an empty resolver so identifiers pass
-    /// through unchanged. Tests that exercise the chan_id → channel_point path construct a resolver and pre-record.
+    /// Most mapper tests don't care about `chan_id` translation — they pass an empty resolver so identifiers
+    /// pass through unchanged. Tests that exercise the `chan_id` → `channel_point` path construct a resolver
+    /// and pre-record.
     fn empty_resolver() -> ChannelIdResolver {
         ChannelIdResolver::new()
     }
@@ -338,8 +345,8 @@ mod tests {
     #[test]
     fn open_channel_prefers_channel_point_over_chan_id() {
         // When LND includes channel_point in the OPEN_CHANNEL notification, the emitted event keys on the
-        // BOLT 2 channel_id derived from the funding outpoint — that's the cross-backend handle the engine's
-        // AliasMap is bound on. The raw outpoint never reaches NetworkEvent.
+        // BOLT 2 `channel_id` derived from the funding outpoint — that's the cross-backend identifier the
+        // engine's AliasMap is bound on. The raw outpoint never reaches NetworkEvent.
         let p = json!({
             "type": "OPEN_CHANNEL",
             "open_channel": {
@@ -352,8 +359,8 @@ mod tests {
         let evs = map("alice", Source::Channels, &p, &empty_resolver());
         match &evs[0] {
             NetworkEvent::ChannelOpened { channel, .. } => {
-                // Reverse the txid bytes (display BE → internal LE), then XOR last 2 with output_index=1
-                // big-endian (low byte 0x00→0x01).
+                // Reverse the `funding_txid` bytes (display BE → internal LE), then XOR last 2 with
+                // `output_index`=1 big-endian (low byte 0x00→0x01).
                 assert_eq!(channel, "eeddccbbaa99887766554433221100ffeeddccbbaa0099887766554433221101");
             }
             _ => panic!(),
@@ -362,7 +369,7 @@ mod tests {
 
     #[test]
     fn open_channel_records_chan_id_to_channel_point_mapping() {
-        // After an OPEN_CHANNEL with both, a later event keyed by chan_id (e.g. an HTLC event) should resolve.
+        // After an OPEN_CHANNEL with both, a later event keyed by `chan_id` (e.g. an HTLC event) should resolve.
         let r = ChannelIdResolver::new();
         let p = json!({
             "type": "OPEN_CHANNEL",

@@ -70,8 +70,8 @@ pub async fn handle_open(ctx: ActionContext, action: OpenChannel, cancel: Cancel
         }
     };
 
-    // One Lightning channel = two directional `Channel` records sharing the same daemon-side scid. Bind aliases and
-    // emit `ChannelOpened` for each direction.
+    // One Lightning channel = two directional `Channel` records sharing the same daemon-side channel
+    // identifier. Bind aliases and emit `ChannelOpened` for each direction.
     let forward_alias = format!("{}->{}", action.source, action.destination);
     let reverse_alias = format!("{}->{}", action.destination, action.source);
     if let Err(e) = ctx.aliases.bind_channel(&forward_alias, &daemon_identifier) {
