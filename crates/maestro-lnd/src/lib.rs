@@ -16,6 +16,7 @@ pub mod events_for_test {
 }
 
 mod bimodal;
+mod bolt2;
 mod http;
 mod snapshot;
 
@@ -92,6 +93,14 @@ pub struct Lnd {
     invoice_counter: AtomicU64,
     started_at_milliseconds: u128,
     reconcile_sender: tokio::sync::Mutex<Option<tokio::sync::mpsc::Sender<()>>>,
+    /// LND's per-channel RPCs (`/v1/channels/{transaction_identifier}/{output_index}`, `/v1/chanpolicy`) want
+    /// the funding outpoint shape (`transaction_identifier:output_index`), but the rest of Maestro identifies
+    /// channels by their BOLT 2 channel identifier (the form CLN uses natively and the one the engine binds
+    /// aliases to). This cache lets `channel_point_for` translate channel_identifier → channel_point without a
+    /// round-trip on every RPC. Populated by `open_channel`, `local_channel_balances`, and (lazily)
+    /// `channel_point_for` itself when it misses. Wrapped in `std::sync::Mutex` because no holder crosses an
+    /// await point.
+    channel_index: std::sync::Mutex<std::collections::HashMap<String, String>>,
 }
 
 impl Lnd {
@@ -106,6 +115,7 @@ impl Lnd {
             invoice_counter: AtomicU64::new(0),
             started_at_milliseconds,
             reconcile_sender: tokio::sync::Mutex::new(None),
+            channel_index: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -122,6 +132,7 @@ impl Lnd {
             invoice_counter: AtomicU64::new(0),
             started_at_milliseconds,
             reconcile_sender: tokio::sync::Mutex::new(None),
+            channel_index: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -136,6 +147,35 @@ impl Lnd {
     fn next_invoice_memo(&self) -> String {
         let n = self.invoice_counter.fetch_add(1, Ordering::Relaxed);
         format!("maestro-{}-{}", self.started_at_milliseconds, n)
+    }
+
+    /// Translate a BOLT 2 channel identifier → LND's per-channel RPC shape
+    /// (`transaction_identifier:output_index`). Cache miss triggers a `/v1/channels` query and retries — LND
+    /// only assigns the short channel identifier at funding-tx confirmation, so a freshly-opened channel may
+    /// not be in our cache yet if `open_channel` raced an immediate RPC.
+    async fn channel_point_for(&self, channel_identifier: &str) -> Result<String, BackendError> {
+        if let Some(cp) =
+            self.channel_index.lock().expect("channel_index poisoned").get(channel_identifier).cloned()
+        {
+            return Ok(cp);
+        }
+        self.refresh_channel_index().await?;
+        self.channel_index.lock().expect("channel_index poisoned").get(channel_identifier).cloned().ok_or_else(
+            || LndError::BadArgument(format!("LND has no channel for channel_identifier {channel_identifier:?}")).into(),
+        )
+    }
+
+    /// Query `/v1/channels` and (re)populate the `channel_identifier → channel_point` cache for every channel
+    /// LND currently knows about.
+    async fn refresh_channel_index(&self) -> Result<(), BackendError> {
+        let entries = events::reconcile::list_channels(&self.http).await.map_err(LndError::Http)?;
+        let mut g = self.channel_index.lock().expect("channel_index poisoned");
+        for e in entries {
+            if let Ok(channel_identifier) = bolt2::channel_identifier_from_channel_point(&e.channel_point) {
+                g.insert(channel_identifier, e.channel_point);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -248,14 +288,22 @@ impl NodeBackend for Lnd {
         }
         let response: ChannelPoint =
             self.http.call(Method::POST, "/v1/channels", Some(body)).await.map_err(LndError::Http)?;
-        // Identifier: canonical `channel_point` = `BE_hex(funding_txid):output_index`. Must match the format LND
-        // uses in `subscribe_channel_events` notifications so AliasMap binds the same string the engine later
-        // sees on the event side.
+        // The engine identifies channels by their BOLT 2 channel identifier (the form CLN uses natively).
+        // LND's wire shape is the funding outpoint (`transaction_identifier:output_index`); derive the
+        // channel identifier from it and cache the inverse so close/update_policy RPCs translate
+        // channel_identifier → channel_point locally without a round-trip.
         let transaction_identifier_hex = format_canonical_txid(
             response.funding_transaction_identifier_str.as_deref(),
             response.funding_transaction_identifier_bytes.as_deref(),
         )?;
-        Ok(format!("{transaction_identifier_hex}:{}", response.output_index.unwrap_or(0)))
+        let channel_point = format!("{transaction_identifier_hex}:{}", response.output_index.unwrap_or(0));
+        let channel_identifier = bolt2::channel_identifier_from_channel_point(&channel_point)
+            .map_err(|e| LndError::BadArgument(format!("derive channel identifier: {e}")))?;
+        self.channel_index
+            .lock()
+            .expect("channel_index poisoned")
+            .insert(channel_identifier.clone(), channel_point);
+        Ok(channel_identifier)
     }
 
     async fn pay_invoice(&self, invoice: &str) -> Result<u64, BackendError> {
@@ -347,11 +395,12 @@ impl NodeBackend for Lnd {
     }
 
     async fn close_channel(&self, channel: &str, kind: Close) -> Result<(), BackendError> {
-        // DELETE /v1/channels/{funding_txid}/{output_index}?force=... Channel id format: `<txid_hex>:<idx>` (from
-        // open_channel).
-        let (transaction_identifier, idx) = channel
-            .split_once(':')
-            .ok_or_else(|| LndError::BadArgument(format!("channel id {channel} not in <txid>:<idx> form")))?;
+        // `channel` is the BOLT 2 channel identifier (what `Lnd::open_channel` returned). LND's per-channel
+        // RPC shape is the funding outpoint, so look up via the local channel_identifier → channel_point index.
+        let channel_point = self.channel_point_for(channel).await?;
+        let (transaction_identifier, idx) = channel_point.split_once(':').ok_or_else(|| {
+            LndError::BadArgument(format!("LND channel_point {channel_point} not in <txid>:<idx> form"))
+        })?;
         let force = matches!(kind, Close::Unilateral);
         let path = format!("/v1/channels/{transaction_identifier}/{idx}?force={force}");
 
@@ -393,9 +442,10 @@ impl NodeBackend for Lnd {
         {
             return Err(BackendError::Remote("update_policy called with no fields set".into()));
         }
-        let (transaction_identifier, idx) = channel
-            .split_once(':')
-            .ok_or_else(|| LndError::BadArgument(format!("channel id {channel} not in <txid>:<idx> form")))?;
+        let channel_point = self.channel_point_for(channel).await?;
+        let (transaction_identifier, idx) = channel_point.split_once(':').ok_or_else(|| {
+            LndError::BadArgument(format!("LND channel_point {channel_point} not in <txid>:<idx> form"))
+        })?;
 
         // POST /v1/chanpolicy. We always go per-channel via chan_point.
         let mut body = json!({
@@ -429,7 +479,7 @@ impl NodeBackend for Lnd {
         // through is a follow-on; for now we silently ignore the bool with a debug log.
         if let Some(v) = enabled {
             tracing::debug!(
-                channel,
+                channel = %channel_point,
                 enabled = v,
                 "LND update_policy: `enabled` field ignored (requires separate updatechanstatus RPC)"
             );
@@ -467,7 +517,24 @@ impl NodeBackend for Lnd {
 
     async fn local_channel_balances(&self) -> Result<Vec<(String, u64)>, BackendError> {
         let entries = events::reconcile::list_channels(&self.http).await.map_err(LndError::Http)?;
-        Ok(entries.into_iter().map(|e| (e.channel_point, e.balance)).collect())
+        let mut g = self.channel_index.lock().expect("channel_index poisoned");
+        let mut out = Vec::with_capacity(entries.len());
+        for e in entries {
+            // Derive the BOLT 2 channel identifier from the funding outpoint and cache the inverse for later
+            // RPC dispatch. Channels whose outpoint can't be parsed (shouldn't happen with LND's canonical
+            // shape) are skipped.
+            match bolt2::channel_identifier_from_channel_point(&e.channel_point) {
+                Ok(channel_identifier) => {
+                    g.insert(channel_identifier.clone(), e.channel_point);
+                    out.push((channel_identifier, e.balance));
+                }
+                Err(err) => {
+                    tracing::warn!(channel_point = %e.channel_point, error = %err,
+                        "LND: skipping channel; could not derive channel identifier");
+                }
+            }
+        }
+        Ok(out)
     }
 
     async fn snapshot(&self, network: &Network, aliases: &AliasMap) -> Result<ChannelBeliefs, BackendError> {
@@ -705,20 +772,17 @@ mod tests {
     #[tokio::test]
     async fn update_policy_rejects_empty() {
         let lnd = Lnd::new_with_creds(config(), VALID_PEM, b"\x01").unwrap();
-        let err = lnd.update_policy("abc:0", None, None, None, None, None, None).await.unwrap_err();
+        let err = lnd.update_policy("abc", None, None, None, None, None, None).await.unwrap_err();
         assert!(matches!(err, BackendError::Remote(_)));
     }
 
     #[tokio::test]
-    async fn update_policy_rejects_bad_channel_id_format() {
+    async fn update_policy_rejects_unknown_channel() {
+        // An unmapped channel identifier triggers `channel_point_for` to fall back on `/v1/channels`, which
+        // can't reach a real LND in this test setup — so the call must error (either lookup-miss after a
+        // failed refresh, or transport failure during the refresh itself). Both shapes are acceptable failures.
         let lnd = Lnd::new_with_creds(config(), VALID_PEM, b"\x01").unwrap();
-        let err = lnd.update_policy("not-a-channel-id", Some(1000), None, None, None, None, None).await.unwrap_err();
-        match err {
-            BackendError::Remote(msg) => {
-                assert!(msg.contains("txid"), "got {msg}")
-            }
-            _ => panic!(),
-        }
+        assert!(lnd.update_policy("not-a-channel-id", Some(1000), None, None, None, None, None).await.is_err());
     }
 
     #[tokio::test]
@@ -742,13 +806,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn close_channel_rejects_bad_id_format() {
+    async fn close_channel_rejects_unknown_channel() {
+        // Same shape as `update_policy_rejects_unknown_channel`: lookup miss + refresh failure must surface
+        // as an error rather than panic or silent success.
         let lnd = Lnd::new_with_creds(config(), VALID_PEM, b"\x01").unwrap();
-        let err = lnd.close_channel("nope", Close::Cooperative).await.unwrap_err();
-        match err {
-            BackendError::Remote(msg) => assert!(msg.contains("txid"), "got {msg}"),
-            _ => panic!(),
-        }
+        assert!(lnd.close_channel("nope", Close::Cooperative).await.is_err());
     }
 
     #[tokio::test]

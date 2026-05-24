@@ -1,14 +1,16 @@
 //! Reconcile-time channel-balance snapshotting. `reconcile_now` queries `/v1/channels`, emits one `BalanceSet`
-//! per channel keyed by `channel_point`, and populates the resolver with every observed `(chan_id, channel_point)`
-//! pair. See `docs/SPEC.md` §11.4.
+//! per channel keyed by the BOLT 2 channel identifier (the form CLN uses natively and the engine binds
+//! aliases on), and populates the resolver with every observed (LND `chan_id`, `channel_point`) pair. See
+//! `docs/SPEC.md` §11.4.
 
+use crate::bolt2;
 use crate::events::resolver::ChannelIdResolver;
 use crate::http::{HttpClient, HttpError};
 use maestro_types::NetworkEvent;
 use reqwest::Method;
 use serde::Deserialize;
 use tokio::sync::mpsc;
-use tracing::trace;
+use tracing::{trace, warn};
 
 /// Query `/v1/channels`, emit a `BalanceSet` for every channel, populate `resolver`. Used at backend startup
 /// and on engine-triggered reconcile.
@@ -21,9 +23,17 @@ pub(crate) async fn reconcile_now(
     let snapshot = list_channels(http).await?;
     for entry in snapshot {
         resolver.record(&entry.chan_id, &entry.channel_point);
+        let channel_identifier = match bolt2::channel_identifier_from_channel_point(&entry.channel_point) {
+            Ok(identifier) => identifier,
+            Err(e) => {
+                warn!(channel_point = %entry.channel_point, error = %e,
+                    "LND reconcile: cannot derive channel identifier; skipping BalanceSet");
+                continue;
+            }
+        };
         let ev = NetworkEvent::BalanceSet {
             observer: observer.to_string(),
-            channel: entry.channel_point,
+            channel: channel_identifier,
             balance: entry.balance,
         };
         if tx.send(ev).await.is_err() {

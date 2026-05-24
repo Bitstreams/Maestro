@@ -12,10 +12,20 @@
 //! Balance events come from transport's refresh path, not here. Daemon IDs pass through unchanged — alias resolution is
 //! the engine's job. ACTIVE/INACTIVE are link-state, not lifecycle; dropped silently.
 
+use crate::bolt2;
 use crate::events::htlc_tracker::{HtlcKind, HtlcTracker, InFlight};
 use crate::events::resolver::ChannelIdResolver;
 use maestro_types::NetworkEvent;
 use serde_json::Value;
+
+/// Translate LND's funding outpoint (`transaction_identifier:output_index`) into the BOLT 2 channel
+/// identifier — the form CLN uses natively and the one Maestro's alias map binds against. If the input isn't a
+/// valid outpoint, fall back to the raw string so an unresolved event still surfaces (the engine's
+/// `translate()` then passes it through). Used everywhere this mapper emits a `channel` field on a
+/// `NetworkEvent`.
+fn channel_field_from_outpoint(channel_point: &str) -> String {
+    bolt2::channel_identifier_from_channel_point(channel_point).unwrap_or_else(|_| channel_point.to_string())
+}
 
 #[derive(Debug, Clone, Copy)]
 pub enum Source {
@@ -62,18 +72,19 @@ fn map_open_channel(observer: &str, channel: Option<&Value>, resolver: &ChannelI
         resolver.record(chan_id, channel_point);
     }
 
-    // Emit keyed by channel_point (canonical, what `open_channel` returned). Translate via the resolver if only
-    // chan_id is on the payload; fall through to the raw chan_id if neither shape is registered yet.
-    let identifier = channel_point.map(str::to_string).or_else(|| chan_id.map(|c| resolver.resolve(c)));
+    // Resolve to channel_point (canonical funding outpoint), then derive the BOLT 2 channel identifier — the
+    // cross-backend shape the engine's AliasMap is keyed by. Emitting any other shape would force-leak the
+    // daemon's native identifier into events.jsonl.
+    let outpoint = channel_point.map(str::to_string).or_else(|| chan_id.map(|c| resolver.resolve(c)));
 
-    let (Some(identifier), Some(peer), Some(capacity_sat)) = (identifier, peer, capacity_sat) else {
+    let (Some(outpoint), Some(peer), Some(capacity_sat)) = (outpoint, peer, capacity_sat) else {
         return Vec::new();
     };
     let capacity_msat = capacity_sat.saturating_mul(1000);
 
     vec![NetworkEvent::ChannelOpened {
         observer: observer.to_string(),
-        channel: identifier,
+        channel: channel_field_from_outpoint(&outpoint),
         // Source public_key filled by engine's alias map.
         source: String::new(),
         destination: peer.to_string(),
@@ -84,13 +95,16 @@ fn map_open_channel(observer: &str, channel: Option<&Value>, resolver: &ChannelI
 fn map_closed_channel(observer: &str, summary: Option<&Value>, resolver: &ChannelIdResolver) -> Vec<NetworkEvent> {
     let Some(s) = summary else { return Vec::new() };
     // Prefer channel_point (canonical). Fall back to chan_id resolved via the cache.
-    let identifier = s
+    let outpoint = s
         .get("channel_point")
         .and_then(Value::as_str)
         .map(str::to_string)
         .or_else(|| s.get("chan_id").and_then(Value::as_str).map(|c| resolver.resolve(c)));
-    let Some(identifier) = identifier else { return Vec::new() };
-    vec![NetworkEvent::ChannelClosed { observer: observer.to_string(), channel: identifier }]
+    let Some(outpoint) = outpoint else { return Vec::new() };
+    vec![NetworkEvent::ChannelClosed {
+        observer: observer.to_string(),
+        channel: channel_field_from_outpoint(&outpoint),
+    }]
 }
 
 fn map_fully_resolved_channel(point: Option<&Value>) -> Vec<NetworkEvent> {
@@ -202,8 +216,10 @@ pub(crate) fn map_htlc_event(
 }
 
 fn emit_deltas(observer: &str, in_flight: &InFlight, resolver: &ChannelIdResolver) -> Vec<NetworkEvent> {
-    let in_ch = resolver.resolve(&in_flight.incoming_channel);
-    let out_ch = resolver.resolve(&in_flight.outgoing_channel);
+    // Resolver translates LND's `chan_id` (event-side) to channel_point (funding outpoint), then we derive the
+    // BOLT 2 channel_id for the cross-backend handle.
+    let in_ch = channel_field_from_outpoint(&resolver.resolve(&in_flight.incoming_channel));
+    let out_ch = channel_field_from_outpoint(&resolver.resolve(&in_flight.outgoing_channel));
     let in_delta = i64::try_from(in_flight.incoming_amt_msat).unwrap_or(i64::MAX);
     let out_delta = i64::try_from(in_flight.outgoing_amt_msat).unwrap_or(i64::MAX);
 
@@ -321,9 +337,9 @@ mod tests {
 
     #[test]
     fn open_channel_prefers_channel_point_over_chan_id() {
-        // When LND includes channel_point in the OPEN_CHANNEL notification, the event must key on it (matches
-        // what Lnd::open_channel returned, which is what AliasMap bound). Otherwise the engine creates a ghost
-        // record with source: "".
+        // When LND includes channel_point in the OPEN_CHANNEL notification, the emitted event keys on the
+        // BOLT 2 channel_id derived from the funding outpoint — that's the cross-backend handle the engine's
+        // AliasMap is bound on. The raw outpoint never reaches NetworkEvent.
         let p = json!({
             "type": "OPEN_CHANNEL",
             "open_channel": {
@@ -336,7 +352,9 @@ mod tests {
         let evs = map("alice", Source::Channels, &p, &empty_resolver());
         match &evs[0] {
             NetworkEvent::ChannelOpened { channel, .. } => {
-                assert_eq!(channel, "0011223344556677889900aabbccddeeff00112233445566778899aabbccddee:1");
+                // Reverse the txid bytes (display BE → internal LE), then XOR last 2 with output_index=1
+                // big-endian (low byte 0x00→0x01).
+                assert_eq!(channel, "eeddccbbaa99887766554433221100ffeeddccbbaa0099887766554433221101");
             }
             _ => panic!(),
         }
