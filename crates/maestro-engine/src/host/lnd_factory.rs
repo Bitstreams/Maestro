@@ -143,6 +143,10 @@ tlsextraip=127.0.0.1
 noseedbackup=1
 accept-keysend=1
 
+[protocol]
+# Wumbo: allow channels above the BOLT 0.168 BTC cap.
+protocol.wumbo-channels=true
+
 [Bitcoin]
 bitcoin.active=1
 bitcoin.regtest=1
