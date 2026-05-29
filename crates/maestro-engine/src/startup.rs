@@ -75,7 +75,7 @@ const BRING_UP_PARALLELISM: usize = 16;
 /// `funding/manager.go`). Opens happen before any mining, so hub nodes accumulate pending channels fast. Mine
 /// after every batch so the peak stays below the limit. See SPEC §10.3.
 const OPEN_BATCH_SIZE: usize = 45;
-const OPEN_BATCH_SETTLE_MS: u64 = 1_000;
+const OPEN_BATCH_SETTLE_MS: u64 = 5_000;
 
 #[allow(clippy::too_many_arguments)]
 pub async fn bring_up<F>(

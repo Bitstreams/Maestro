@@ -188,7 +188,8 @@ log-level=info
         let config = ClnConfig {
             rune,
             base_url: format!("http://127.0.0.1:{rest_port}"),
-            timeout: Duration::from_secs(30),
+            // Generous: a single open can stall on post-mine bitcoind contention at scale (see SPEC §10.3).
+            timeout: Duration::from_secs(120),
             observer: alias.to_string(),
             event_buffer: 256,
         };
