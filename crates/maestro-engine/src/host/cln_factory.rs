@@ -35,6 +35,8 @@ pub enum ClnFactoryError {
     Container(#[from] maestro_container::ContainerError),
     #[error("createrune exec failed: {0}")]
     Rune(String),
+    #[error("chown of cln data dir to host user failed: {0}")]
+    ChownFailed(String),
     #[error("client: {0}")]
     Client(#[from] maestro_cln::ClnError),
     #[error("wrong implementation requested: factory only supports CLN, got {0:?}")]
@@ -163,6 +165,13 @@ log-level=info
         info!(name = %spec.name, %rest_port, %p2p_port, "launching CLN container");
         let container = self.cm.launch(&spec).await.map_err(ClnFactoryError::Container)?;
 
+        // lightningd runs as root inside the container and writes its data dir mode 700 root:root; the host
+        // (non-root) maestro process can't read, traverse, or remove anything inside. Chown to the host
+        // uid:gid via docker exec so volume cleanup at decommission works and host-side tooling can inspect.
+        // CLN doesn't currently expose any on-disk credentials to the host (auth is via in-memory rune), but
+        // this also future-proofs that.
+        chown_data_dir_to_host(&container, "/root/.lightning").await?;
+
         // `createrune` returns `{rune, unique_id}` JSON.
         let exec_out =
             container.exec(&["lightning-cli", "--regtest", "createrune"]).await.map_err(ClnFactoryError::Container)?;
@@ -246,6 +255,20 @@ log-level=info
 fn parse_rune(stdout: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(stdout).ok()?;
     v.get("rune")?.as_str().map(String::from)
+}
+
+/// `chown -R <host-uid>:<host-gid> <path>` inside the container. Files written by lightningd (which runs as
+/// root inside the image) become readable + deletable by the maestro host process. Caller invokes this once per
+/// node, right after `cm.launch` returns.
+async fn chown_data_dir_to_host(container: &Container, path: &str) -> Result<(), ClnFactoryError> {
+    let uid = nix::unistd::Uid::current().as_raw();
+    let gid = nix::unistd::Gid::current().as_raw();
+    let owner = format!("{uid}:{gid}");
+    let out = container.exec(&["chown", "-R", &owner, path]).await.map_err(ClnFactoryError::Container)?;
+    if out.exit_code != 0 {
+        return Err(ClnFactoryError::ChownFailed(format!("exit={} stderr={}", out.exit_code, out.stderr.trim())));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

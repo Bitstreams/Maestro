@@ -59,7 +59,7 @@ bytes         = "=1.7.2"
 url           = "=2.5.2"
 tempfile      = "=3.13.0"
 clap          = { version = "=4.5.20", features = ["derive"] }
-nix           = { version = "=0.29.0", features = ["resource"] }
+nix           = { version = "=0.29.0", features = ["resource", "user"] }
 hex           = "=0.4.3"
 
 # containers

@@ -4,12 +4,15 @@
 //! Multi-LND on host net works only because the readiness probe pins `--rpcserver` per container — otherwise every LND
 //! past the first dials the first's gRPC and rejects the cert.
 //!
-//! Macaroon lands at `data/chain/bitcoin/regtest/admin.macaroon` after wallet init; we wait up to 5s.
+//! lnd inside the container runs as root and writes `tls.cert` (mode 644) and `admin.macaroon` (mode 640
+//! root:root) under the bind-mounted data dir. On a host where maestro runs as a non-root user, the macaroon
+//! is unreadable. Post-launch `docker exec chown -R <host-uid>:<host-gid> /root/.lnd` makes the credentials
+//! loadable by the LndClient on the host and the volume cleanable at decommission.
 //!
 //! `--noseedbackup` lets lnd auto-init the wallet (fine for regtest); without it, lnd blocks on `lncli create`.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,8 +35,8 @@ pub enum LndFactoryError {
     Io(#[from] std::io::Error),
     #[error("container: {0}")]
     Container(#[from] maestro_container::ContainerError),
-    #[error("lnd credential file did not appear within {0:?}")]
-    CredentialTimeout(Duration),
+    #[error("chown of lnd data dir to host user failed: {0}")]
+    ChownFailed(String),
     #[error("client: {0}")]
     Client(#[from] maestro_lnd::LndError),
     #[error("wrong implementation requested: factory only supports LND, got {0:?}")]
@@ -194,11 +197,15 @@ bitcoind.zmqpubrawtx=tcp://127.0.0.1:{zmq_tx}
         info!(name = %spec.name, %rest_port, %grpc_port, %p2p_port, "launching LND container");
         let container = self.cm.launch(&spec).await.map_err(LndFactoryError::Container)?;
 
-        // tls.cert is written early; admin.macaroon waits on wallet init (noseedbackup is fast but not instant).
+        // Readiness probe (`lncli getinfo`) only succeeds once the daemon has written both `tls.cert` and
+        // `admin.macaroon` AND unlocked the wallet — so by the time `cm.launch` returns, both files exist.
+        // The remaining problem is *readability*: lnd runs as root inside the container and writes the macaroon
+        // with mode 640 root:root. The host-side maestro process (running as a non-root user) then can't read
+        // it. Chown the data dir to the host uid:gid via docker exec so the macaroon and TLS cert are loadable
+        // by the LndClient on the host, and the volume can be cleaned up at decommission time.
+        chown_data_dir_to_host(&container, "/root/.lnd").await?;
         let tls_path = node_dir.join("tls.cert");
         let macaroon_path = node_dir.join("data/chain/bitcoin/regtest/admin.macaroon");
-        wait_for_file(&tls_path, Duration::from_secs(30)).await?;
-        wait_for_file(&macaroon_path, Duration::from_secs(30)).await?;
 
         let config = LndConfig {
             tls_cert_path: tls_path,
@@ -267,59 +274,16 @@ bitcoind.zmqpubrawtx=tcp://127.0.0.1:{zmq_tx}
     }
 }
 
-/// Poll for `path` to become a non-empty file. Used to wait for lnd to write `tls.cert` and `admin.macaroon`. Just
-/// attempts the read each tick — `tokio::fs::read` returns `NotFound`/`Other` for missing-or-not-yet-readable paths,
-/// and treats partially-flushed (empty) reads the same as missing.
-async fn wait_for_file(path: &Path, timeout: Duration) -> Result<(), LndFactoryError> {
-    let start = std::time::Instant::now();
-    loop {
-        if let Ok(bytes) = tokio::fs::read(path).await
-            && !bytes.is_empty()
-        {
-            return Ok(());
-        }
-        if start.elapsed() > timeout {
-            return Err(LndFactoryError::CredentialTimeout(timeout));
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+/// `chown -R <host-uid>:<host-gid> <path>` inside the container. Files written by the daemon (which runs as root
+/// inside the image) become readable + deletable by the maestro host process. Caller invokes this once per node,
+/// right after `cm.launch` returns.
+async fn chown_data_dir_to_host(container: &Container, path: &str) -> Result<(), LndFactoryError> {
+    let uid = nix::unistd::Uid::current().as_raw();
+    let gid = nix::unistd::Gid::current().as_raw();
+    let owner = format!("{uid}:{gid}");
+    let out = container.exec(&["chown", "-R", &owner, path]).await.map_err(LndFactoryError::Container)?;
+    if out.exit_code != 0 {
+        return Err(LndFactoryError::ChownFailed(format!("exit={} stderr={}", out.exit_code, out.stderr.trim())));
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::tempdir;
-
-    #[tokio::test]
-    async fn wait_for_file_returns_when_file_appears() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("hello");
-        let path2 = path.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            tokio::fs::write(&path2, b"hello").await.unwrap();
-        });
-        wait_for_file(&path, Duration::from_secs(2)).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn wait_for_file_times_out_when_file_never_appears() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("missing");
-        let err = wait_for_file(&path, Duration::from_millis(200)).await.unwrap_err();
-        assert!(matches!(err, LndFactoryError::CredentialTimeout(_)));
-    }
-
-    #[tokio::test]
-    async fn wait_for_file_skips_empty_files() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("file");
-        tokio::fs::write(&path, b"").await.unwrap();
-        let path2 = path.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            tokio::fs::write(&path2, b"data").await.unwrap();
-        });
-        wait_for_file(&path, Duration::from_secs(2)).await.unwrap();
-    }
+    Ok(())
 }
