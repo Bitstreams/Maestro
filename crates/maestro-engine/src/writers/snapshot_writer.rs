@@ -93,17 +93,21 @@ impl SnapshotWriter {
         brier: BrierByObserver,
     ) -> io::Result<String> {
         let timestamp = self.t0.elapsed().as_secs_f64();
-        let topology_json =
-            serde_json::to_vec_pretty(&TopologyFile { task, timestamp, topology }).map_err(io::Error::other)?;
-        let beliefs_json =
-            serde_json::to_vec_pretty(&BeliefsFile { task, timestamp, beliefs }).map_err(io::Error::other)?;
-        let brier_json = serde_json::to_vec_pretty(&BrierFile { task, timestamp, brier }).map_err(io::Error::other)?;
+        let task = task.to_string();
+        let topology = topology.clone();
 
-        // Sync tar+gzip — offload to the blocking pool. `beliefs.json` grows as
-        // `observers × channels × samples`, so at scale this can stall the async runtime if run inline.
+        // Serialize + tar + gzip all on the blocking pool. `beliefs`/`brier` grow as observers × channels, so the
+        // serde pass (not just the I/O) would stall the async runtime at scale if run inline.
         let archive_name = format!("{task}.tar.gz");
         let archive_path = self.dir.join(&archive_name);
         tokio::task::spawn_blocking(move || -> io::Result<()> {
+            let topology_json =
+                serde_json::to_vec_pretty(&TopologyFile { task: &task, timestamp, topology: &topology })
+                    .map_err(io::Error::other)?;
+            let beliefs_json = serde_json::to_vec_pretty(&BeliefsFile { task: &task, timestamp, beliefs })
+                .map_err(io::Error::other)?;
+            let brier_json =
+                serde_json::to_vec_pretty(&BrierFile { task: &task, timestamp, brier }).map_err(io::Error::other)?;
             let file = std::fs::File::create(&archive_path)?;
             let encoder = GzEncoder::new(file, Compression::default());
             let mut tar = tar::Builder::new(encoder);

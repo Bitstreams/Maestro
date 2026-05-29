@@ -145,11 +145,10 @@ where
         }));
     }
 
-    // Fund each source-of-channel node from settlement. Mine 1 block after every send so the funding tx confirms
-    // before the next: bitcoind's default mempool-descendant limit is 25, and chaining all funding txs through
-    // wallet change outputs would hit it at the 26th source on large topologies. After the loop, mine 5 more so
-    // even the last funding tx reaches CLN/LND's ≥6-conf bar for `fundchannel` inputs. Sum capacity on the
-    // canonical (lex-smaller-source) side only — `topology.channels` is directional.
+    // Fund every source-of-channel node from settlement, then confirm all funding txs in one mine (below). The
+    // raised bitcoind mempool limits (bitcoind.rs) let the funding txs chain unconfirmed through wallet change, so
+    // we don't mine per-send — that stormed a full-network block sync on every source. Sum capacity on the
+    // canonical (lex-smaller-source) side only — `topology.channels` is directional. See SPEC §10.3.
     let mut targets: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
     for ch in topology.channels.values() {
         if ch.source < ch.destination {
@@ -174,10 +173,10 @@ where
         crate::funding::top_up(alias, &backend, &settlement, *target_msat)
             .await
             .map_err(|source| StartupError::Fund { alias: alias.clone(), source })?;
-        settlement.mine_blocks(1, None).await.map_err(StartupError::Mine)?;
     }
     if !targets.is_empty() {
-        settlement.mine_blocks(5, None).await.map_err(StartupError::Mine)?;
+        // One mine confirms the whole batch — 6 blocks clears CLN/LND's ≥6-conf bar for fundchannel inputs.
+        settlement.mine_blocks(6, None).await.map_err(StartupError::Mine)?;
         // Drain every source's settle-wait concurrently, emitting a 15s heartbeat (settled / total) so the
         // wait isn't a silent black box — a flat count means stuck, a climbing one means progress. See SPEC §10.3.
         let mut pending: futures::stream::FuturesUnordered<_> = targets

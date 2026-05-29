@@ -6,6 +6,7 @@
 //! [`brier_for_edge`].
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use maestro_backend::{ChannelBeliefs, ProbabilitySample, SAMPLE_COUNT, linear_sweep};
 use maestro_experiment::Snapshot;
@@ -93,7 +94,41 @@ pub async fn handle(ctx: ActionContext, action: Snapshot, cancel: CancellationTo
         }
     }
 
-    let brier_by_observer = compute_brier_by_observer(&network, &beliefs);
+    // Per-observer Brier is independent — each reads the shared, read-only network and writes its own row — and at
+    // scale it's ~observers × channels × samples of synchronous work. Fan it across the blocking pool so it never
+    // grinds on the async runtime (which would starve the per-node event forwarders). See SPEC §12.2.
+    let network = Arc::new(network);
+    let beliefs = Arc::new(beliefs);
+    let chunk_count = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8);
+    let mut chunks: Vec<Vec<String>> = (0..chunk_count).map(|_| Vec::new()).collect();
+    for (i, alias) in beliefs.keys().enumerate() {
+        chunks[i % chunk_count].push(alias.clone()); // round-robin so hub/leaf cost spreads across chunks
+    }
+    let mut chunk_handles = Vec::new();
+    for chunk in chunks.into_iter().filter(|c| !c.is_empty()) {
+        let network = Arc::clone(&network);
+        let beliefs = Arc::clone(&beliefs);
+        chunk_handles.push(tokio::task::spawn_blocking(move || {
+            let adjacency = Adjacency::build(&network);
+            chunk
+                .into_iter()
+                .map(|alias| {
+                    let row = score_observer(&alias, &beliefs[&alias], &network, &adjacency);
+                    (alias, row)
+                })
+                .collect::<Vec<_>>()
+        }));
+    }
+    let mut brier_by_observer = BrierByObserver::new();
+    for handle in chunk_handles {
+        match handle.await {
+            Ok(rows) => brier_by_observer.extend(rows),
+            Err(e) => warn!(error = %e, "Snapshot: brier chunk panicked"),
+        }
+    }
+    // All chunk tasks have joined, so the Arcs are uncontended — reclaim sole ownership for the writer.
+    let network = Arc::try_unwrap(network).unwrap_or_else(|a| (*a).clone());
+    let beliefs = Arc::try_unwrap(beliefs).unwrap_or_else(|a| (*a).clone());
 
     let Some(writer) = ctx.snapshot_writer.as_ref() else {
         debug!("Snapshot: no SnapshotWriter wired (dry-run/test); not writing file or emitting pointer");
@@ -122,39 +157,38 @@ fn task_name_from_path(path: &str) -> String {
     path.rsplit('.').next().unwrap_or(path).to_string()
 }
 
-/// For each observer in `beliefs`, score every channel in `network.channels ∪ observer.beliefs.keys()`,
-/// excluding self-channels. See [`brier_for_edge`] for the four-case scoring rule and
-/// [`distance_to_edge`] for the distance definition.
-fn compute_brier_by_observer(network: &Network, beliefs: &HashMap<String, ChannelBeliefs>) -> BrierByObserver {
-    let adjacency = Adjacency::build(network);
-    let mut out = BrierByObserver::new();
-    for (observer_alias, observer_beliefs) in beliefs {
-        let distances = adjacency.bfs_from(observer_alias);
-        let mut per_channel: HashMap<String, EdgeBrier> = HashMap::new();
+/// Score one observer against every channel in `network.channels ∪ observer_beliefs.keys()`, excluding
+/// self-channels. See [`brier_for_edge`] for the four-case scoring rule and [`distance_to_edge`] for the
+/// distance definition. Called once per observer; the handler fans these across the blocking pool.
+fn score_observer(
+    observer_alias: &str,
+    observer_beliefs: &ChannelBeliefs,
+    network: &Network,
+    adjacency: &Adjacency,
+) -> HashMap<String, EdgeBrier> {
+    let distances = adjacency.bfs_from(observer_alias);
+    let mut per_channel: HashMap<String, EdgeBrier> = HashMap::new();
 
-        let channel_identifiers: HashSet<&str> =
-            network.channels.keys().chain(observer_beliefs.keys()).map(String::as_str).collect();
+    let channel_identifiers: HashSet<&str> =
+        network.channels.keys().chain(observer_beliefs.keys()).map(String::as_str).collect();
 
-        for channel_identifier in channel_identifiers {
-            let ground_truth = network.channels.get(channel_identifier);
-            // Self-channels: observer knows those balances exactly; out of scope.
-            if let Some(c) = ground_truth
-                && (c.source == *observer_alias || c.destination == *observer_alias)
-            {
-                continue;
-            }
-            // Treat empty curves as "no belief" — the backend produced a slot with no samples.
-            let belief = observer_beliefs.get(channel_identifier).filter(|v| !v.is_empty());
-            let Some((brier, kind)) = brier_for_edge(belief, ground_truth) else { continue };
-            per_channel.insert(
-                channel_identifier.to_string(),
-                EdgeBrier { brier, distance: distance_to_edge(ground_truth, &distances), kind },
-            );
+    for channel_identifier in channel_identifiers {
+        let ground_truth = network.channels.get(channel_identifier);
+        // Self-channels: observer knows those balances exactly; out of scope.
+        if let Some(c) = ground_truth
+            && (c.source == observer_alias || c.destination == observer_alias)
+        {
+            continue;
         }
-
-        out.insert(observer_alias.clone(), per_channel);
+        // Treat empty curves as "no belief" — the backend produced a slot with no samples.
+        let belief = observer_beliefs.get(channel_identifier).filter(|v| !v.is_empty());
+        let Some((brier, kind)) = brier_for_edge(belief, ground_truth) else { continue };
+        per_channel.insert(
+            channel_identifier.to_string(),
+            EdgeBrier { brier, distance: distance_to_edge(ground_truth, &distances), kind },
+        );
     }
-    out
+    per_channel
 }
 
 /// Four-case Brier (observer has belief × edge in ground truth):
