@@ -162,11 +162,23 @@ where
     }
     if !targets.is_empty() {
         settlement.mine_blocks(5, None).await.map_err(StartupError::Mine)?;
-        info!("waiting for funding txs to settle (up to 30s)");
-        for (alias, target_msat) in &targets {
-            if let Some(backend) = backends.get(alias) {
-                crate::funding::wait_for_balance(&backend, *target_msat).await;
-            }
+        // Settle all sources concurrently under one deadline. One-at-a-time left the first-checked nodes
+        // underfunded (they hadn't synced the just-mined blocks yet) and they underflowed at channel-open.
+        // See SPEC §10.3.
+        info!(nodes = targets.len(), "waiting for funding to settle");
+        let settled = futures::future::join_all(targets.iter().filter_map(|(alias, target_msat)| {
+            let backend = backends.get(alias)?;
+            let target = *target_msat;
+            Some(async move { crate::funding::wait_for_balance(&backend, target).await })
+        }))
+        .await;
+        let short = settled.iter().filter(|funded| !**funded).count();
+        if short > 0 {
+            warn!(
+                short,
+                total = settled.len(),
+                "sources below funding target after settle; their channel opens may fail"
+            );
         }
     }
 

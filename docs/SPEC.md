@@ -889,7 +889,7 @@ For each node in the loaded topology, in arbitrary order:
 
 After all nodes are up:
 
-6. Fund every source node to at least `max(total_outgoing_capacity × fund_multiplier, fund_floor)` msat via settlement transfers, with one block mined between transfers and an additional five blocks at the end. The funding settle deadline (default 30 s per node) is non-fatal on timeout.
+6. Fund every source node to at least `max(total_outgoing_capacity × fund_multiplier, fund_floor)` msat via settlement transfers, with one block mined between transfers and an additional five blocks at the end. All sources' wallets are then polled **concurrently** under a single settle deadline (default 180 s) — sequential per-node polling let early-checked nodes time out before syncing and proceed underfunded, which then underflowed at channel-open. Timeout is non-fatal, but a source still below target will likely fail to open its channels (logged as `sources below funding target after settle`).
 7. Connect peers, deduped by sorted alias pair.
 8. For each Lightning channel (selected by canonical side, where `source < destination`), call `source.open_channel(destination_pubkey, capacity, push=0)`. Bind both directional aliases to the returned daemon identifier. Emit synthetic `ChannelOpened` events for both directions.
 9. Mine `--confirmation-blocks` blocks.

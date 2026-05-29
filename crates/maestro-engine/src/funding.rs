@@ -13,8 +13,9 @@ pub const DEFAULT_MULTIPLIER: f64 = 2.0;
 /// 100k sat. Floor for tiny nodes where the multiplied amount won't cover dust + fees.
 pub const DEFAULT_FLOOR: u64 = 100_000_000;
 
-/// CLN's `bcli` plugin polls bitcoind ~5s; 6 blocks worst-case ≈ 30s. LND's ZMQ is faster but we wait the same.
-pub const SETTLE_DEADLINE: Duration = Duration::from_secs(30);
+/// Per-source settle cap, polled concurrently across sources (see `startup.rs`). Sized for large
+/// topologies where wallets sync hundreds of freshly-mined funding blocks (the old 30s assumed ~6).
+pub const SETTLE_DEADLINE: Duration = Duration::from_secs(180);
 
 pub const SETTLE_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
