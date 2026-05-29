@@ -71,6 +71,12 @@ pub use crate::funding::FundingParams;
 /// burst without saturating either the API socket or the host's file-descriptor budget.
 const BRING_UP_PARALLELISM: usize = 16;
 
+/// LND's funding manager has a hardcoded global pending-channel limit of 50 per node (`pendingChansLimit` in
+/// `funding/manager.go`). Opens happen before any mining, so hub nodes accumulate pending channels fast. Mine
+/// after every batch so the peak stays below the limit. See SPEC §10.3.
+const OPEN_BATCH_SIZE: usize = 45;
+const OPEN_BATCH_SETTLE_MS: u64 = 1_000;
+
 #[allow(clippy::too_many_arguments)]
 pub async fn bring_up<F>(
     topology: &Network,
@@ -233,6 +239,7 @@ where
     // Open each Lightning channel once, on the canonical side (`source < destination`). Both directional records in
     // `topology.channels` get their alias bound to the same daemon-id and a synthetic `ChannelOpened` emitted so
     // `Network::apply` keeps both Channel records around.
+    let mut opens_since_mine = 0usize;
     for (channel_alias, ch) in &topology.channels {
         if ch.source >= ch.destination {
             // Reverse direction — bind + emit will happen in the canonical pass below.
@@ -292,6 +299,13 @@ where
                 destination: ch.source.clone(),
                 capacity: ch.capacity,
             });
+        }
+
+        opens_since_mine += 1;
+        if opens_since_mine == OPEN_BATCH_SIZE {
+            opens_since_mine = 0;
+            settlement.mine_blocks(confirmation_blocks, None).await.map_err(StartupError::Mine)?;
+            tokio::time::sleep(Duration::from_millis(OPEN_BATCH_SETTLE_MS)).await;
         }
     }
 
