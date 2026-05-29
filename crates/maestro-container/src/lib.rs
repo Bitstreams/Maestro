@@ -415,12 +415,33 @@ async fn run_readiness_probe(container: &Container, probe: &ReadinessProbe) -> R
                 debug!(container = %container.name, exit = out.exit_code, "not yet ready");
             }
             Err(e) => {
-                last = format!("exec error: {e}");
+                // Container exited (409): fail fast with its captured output. See SPEC §10.3.
+                if matches!(&e, ContainerError::Exec(BollardError::DockerResponseServerError { status_code, .. }) if *status_code == 409)
+                {
+                    let tail = tail_container_logs(container, 20).await;
+                    return Err(ContainerError::Readiness(format!(
+                        "{} exited during bring-up; last output:\n{tail}",
+                        container.name
+                    )));
+                }
+                last = format!("{e}");
                 warn!(container = %container.name, error = %e, "readiness probe error");
             }
         }
         tokio::time::sleep(probe.interval).await;
     }
+}
+
+/// Best-effort tail of a container's buffered stdout/stderr (readable post-exit; no host log file).
+async fn tail_container_logs(container: &Container, max_lines: usize) -> String {
+    let stream = match follow_logs(container, false).await {
+        Ok(s) => s,
+        Err(e) => return format!("(could not read container logs: {e})"),
+    };
+    let chunks: Vec<String> = stream.filter_map(|r| async move { r.ok().map(|l| l.text) }).collect().await;
+    let joined = chunks.concat();
+    let tail: Vec<&str> = joined.lines().rev().take(max_lines).collect();
+    if tail.is_empty() { "(no container output)".into() } else { tail.into_iter().rev().collect::<Vec<_>>().join("\n") }
 }
 
 pub async fn follow_logs(

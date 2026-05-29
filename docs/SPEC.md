@@ -895,6 +895,8 @@ After all nodes are up:
 9. Mine `--confirmation-blocks` blocks.
 10. For each opened channel, push the initial policy from the topology via `update_policy`. Fields not supported by the destination backend are silently skipped.
 
+**Readiness.** Each node's probe polls until exit 0 or timeout. If it finds the container has exited (Docker `409`), bring-up fails that node at once instead of polling a dead container, embedding the container's last buffered stdout in the error — so a daemon that crashed on startup reports *why* in the run log, with no work dir persisted.
+
 ### 10.4 Scheduler
 
 Compilation:
