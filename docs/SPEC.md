@@ -705,10 +705,10 @@ struct Snapshot { target: NodeTarget }
 2. For each registered backend, overlay `backend.local_channel_balances()` onto the clone (authoritative balances at capture time). `balance > capacity` is clamped to `capacity` with a warning.
 3. For each observer alias, `backend.snapshot(&network, &aliases)` → `ChannelBeliefs`.
 4. Compute Brier scores per `(observer, edge)` (§13).
-5. Bundle `topology.json`, `beliefs.json`, `brier.json` (at the tarball's top level) into a gzipped tarball at `<output-dir>/<task>.tar.gz`.
+5. Stream into a gzipped tarball at `<output-dir>/<task>.tar.gz`: one `topology.json` (shared ground truth) plus one `observers/<observer>.json` per observer, serialized and appended one at a time so the full belief set is never held as a single in-memory blob (§12.2).
 6. Emit `GraphSnapshot { task, path }` where `path` is the archive filename.
 
-The three files share a `task` and `timestamp` header (seconds since experiment start).
+Every entry shares a `task` and `timestamp` header (seconds since experiment start).
 
 ---
 
@@ -999,15 +999,14 @@ Records are produced by a single writer task fed by an mpsc channel from the wri
 
 ### 12.2 Snapshot archive
 
-For each `Snapshot` action, one gzipped tarball at `<output-dir>/<task>.tar.gz` containing three JSON files at the top level:
+For each `Snapshot` action, one gzipped tarball at `<output-dir>/<task>.tar.gz`. The shared ground truth goes in one top-level entry; each observer's beliefs and Brier row go in a per-observer entry, so the full observer×edge belief set is never serialized as a single document (that combined blob OOM'd the engine at scale — beliefs grow as observers × channels × samples):
 
 | Entry | Content |
 |---|---|
 | `topology.json` | `{ task, timestamp, topology: Network }` — ground truth with overlaid authoritative balances |
-| `beliefs.json` | `{ task, timestamp, beliefs: { <observer>: ChannelBeliefs } }` |
-| `brier.json` | `{ task, timestamp, brier: { <observer>: { <channel>: { brier, distance, kind } } } }` |
+| `observers/<observer>.json` | `{ task, timestamp, observer, beliefs: ChannelBeliefs, brier: { <channel>: { brier, distance, kind } } }` — one file per observer |
 
-All three share the same `task` and `timestamp` header. `events.jsonl` carries a `graph_snapshot { task, path }` record where `path` is `<task>.tar.gz` (relative to the output directory) so the timeline aligns. Consumption guide in [ANALYSIS.md §3](ANALYSIS.md#3-snapshot-archive).
+Every entry shares the same `task` and `timestamp` header. Entries are written one at a time (serialized + appended in turn) so the writer never holds the whole set in memory at once. `events.jsonl` carries a `graph_snapshot { task, path }` record where `path` is `<task>.tar.gz` (relative to the output directory) so the timeline aligns. Consumption guide in [ANALYSIS.md §3](ANALYSIS.md#3-snapshot-archive).
 
 ### 12.3 `maestro.log`
 

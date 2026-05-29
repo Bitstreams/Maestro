@@ -1,9 +1,11 @@
-//! `Snapshot` action: capture three views of the network at a single instant into `<output-dir>/<task>.tar.gz`
-//! (SPEC §7.11, §12.2; ANALYSIS §3) and emit a lightweight `GraphSnapshot { task, path }` pointer into `events.jsonl`.
+//! `Snapshot` action: capture the network at one instant into `<output-dir>/<task>.tar.gz` — a shared
+//! `topology.json` plus one `observers/<observer>.json` per observer (SPEC §12.2; ANALYSIS §3) — and emit a
+//! `GraphSnapshot { task, path }` pointer into `events.jsonl`.
 //!
-//! Per-(observer, edge) Brier scores and hop distances are computed here against the ground-truth `Network` so
-//! consumers don't redo the belief-vs-balance join. The four cases (observer knows edge × edge is real) live in
-//! [`brier_for_edge`].
+//! Per-(observer, edge) Brier scores and hop distances are computed against the ground-truth `Network` so consumers
+//! don't redo the belief-vs-balance join (four cases in [`brier_for_edge`]). The Brier compute fans across the
+//! blocking pool and entries stream out one at a time — a snapshot neither stalls the async runtime nor holds the
+//! whole observer×edge set in memory (both bit at scale).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -271,6 +273,12 @@ mod tests {
         String::from_utf8(bytes).expect("snapshot entry is UTF-8 JSON")
     }
 
+    /// Parse a single observer's entry (`observers/<observer>.json`) — `{ beliefs, brier, ... }`.
+    fn read_observer(run_dir: &Path, task: &str, observer: &str) -> serde_json::Value {
+        serde_json::from_str(&read_archive_entry(run_dir, task, &format!("observers/{observer}.json")))
+            .expect("observer entry is JSON")
+    }
+
     #[tokio::test]
     async fn emits_one_pointer_event_per_invocation() {
         let tc = build_test_ctx(Network::new(), None);
@@ -312,13 +320,13 @@ mod tests {
 
         // test_support builds an ActionContext with `task_path = "test"`, so the archive is `test.tar.gz`.
         assert!(tc.run_dir.path().join("test.tar.gz").exists(), "snapshot tarball must be written");
-        let raw = read_archive_entry(tc.run_dir.path(), "test", "beliefs.json");
-        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        let alice_map = parsed["beliefs"]["alice"].as_object().unwrap();
+        let alice_map = read_observer(tc.run_dir.path(), "test", "alice");
+        let alice_map = alice_map["beliefs"].as_object().unwrap();
         assert_eq!(alice_map.len(), 2);
         assert!(alice_map.contains_key("ab_f"));
         assert!(alice_map.contains_key("ac_f"));
-        let bob_map = parsed["beliefs"]["bob"].as_object().unwrap();
+        let bob_map = read_observer(tc.run_dir.path(), "test", "bob");
+        let bob_map = bob_map["beliefs"].as_object().unwrap();
         assert_eq!(bob_map.len(), 1);
         assert!(bob_map.contains_key("ab_b"));
     }
@@ -382,9 +390,8 @@ mod tests {
         // Load both on-disk artifacts (extracted from the snapshot tarball) and reconstruct an analysis-style join.
         let archive_path = tc.run_dir.path().join("test.tar.gz");
         let topology_raw = crate::test_support::read_snapshot_archive_entry(&archive_path, "topology.json");
-        let beliefs_raw = crate::test_support::read_snapshot_archive_entry(&archive_path, "beliefs.json");
         let topology: Value = serde_json::from_slice(&topology_raw).expect("topology must be valid JSON");
-        let beliefs: Value = serde_json::from_slice(&beliefs_raw).expect("beliefs must be valid JSON");
+        let alice_obs = read_observer(tc.run_dir.path(), "test", "alice");
 
         let ground_truth_balance =
             topology["topology"]["channels"]["ab_f"]["balance"].as_u64().expect("ground-truth balance must round-trip");
@@ -393,8 +400,7 @@ mod tests {
             "topology.channels[ab_f].balance must match the configured ground truth"
         );
 
-        let probabilities =
-            beliefs["beliefs"]["alice"]["ab_f"].as_array().expect("alice's belief for ab_f must be present");
+        let probabilities = alice_obs["beliefs"]["ab_f"].as_array().expect("alice's belief for ab_f must be present");
 
         // Compute Brier score: mean of (P - outcome)^2 across the samples. `outcome` is 1 if amount < balance else 0 —
         // strict less-than matches askrene's `P = 0 at amount ≥ ceiling` boundary convention (see `brier_for_edge`).
@@ -440,11 +446,11 @@ mod tests {
         .await;
         assert_eq!(outcome, ActionOutcome::Completed);
 
-        let raw = read_archive_entry(tc.run_dir.path(), "test", "beliefs.json");
-        let parsed: Value = serde_json::from_str(&raw).unwrap();
-        let observed = parsed["beliefs"].as_object().expect("beliefs map");
-        assert!(observed.contains_key("alice"), "alice's beliefs must be present");
-        assert!(!observed.contains_key("bob"), "bob has no backend → no beliefs entry");
+        let entries = crate::test_support::list_snapshot_archive_entries(&tc.run_dir.path().join("test.tar.gz"));
+        assert!(entries.iter().any(|e| e == "observers/alice.json"), "alice's entry must be present");
+        assert!(!entries.iter().any(|e| e == "observers/bob.json"), "bob has no backend → no observer entry");
+        let alice: Value = read_observer(tc.run_dir.path(), "test", "alice");
+        assert!(alice["beliefs"].is_object(), "alice's beliefs survived");
     }
 
     /// A backend whose `snapshot()` errors is logged-and-skipped: the snapshot file is still produced with the
@@ -477,12 +483,10 @@ mod tests {
         handle(tc.ctx.clone(), Snapshot { target: NodeTarget::Keyword(TargetKeyword::All) }, CancellationToken::new())
             .await;
 
-        let raw = read_archive_entry(tc.run_dir.path(), "test", "beliefs.json");
-        let parsed: Value = serde_json::from_str(&raw).unwrap();
-        let alice_beliefs = parsed["beliefs"]["alice"].as_object().unwrap();
-        assert_eq!(alice_beliefs.len(), 1, "alice's belief survived");
-        let bob_beliefs = parsed["beliefs"]["bob"].as_object().unwrap();
-        assert!(bob_beliefs.is_empty(), "bob's backend returned empty map → empty observer entry");
+        let alice_obs: Value = read_observer(tc.run_dir.path(), "test", "alice");
+        assert_eq!(alice_obs["beliefs"].as_object().unwrap().len(), 1, "alice's belief survived");
+        let bob_obs: Value = read_observer(tc.run_dir.path(), "test", "bob");
+        assert!(bob_obs["beliefs"].as_object().unwrap().is_empty(), "bob returned empty map → empty observer entry");
     }
 
     /// Snapshot with zero observers in the resolved target produces no directory (the handler returns Completed
@@ -615,10 +619,9 @@ mod tests {
         handle(tc.ctx.clone(), Snapshot { target: NodeTarget::Identifier("alice".into()) }, CancellationToken::new())
             .await;
 
-        let raw = read_archive_entry(tc.run_dir.path(), "test", "brier.json");
-        let parsed: Value = serde_json::from_str(&raw).unwrap();
-        let alice_brier = parsed["brier"]["alice"].as_object().expect("alice has a brier entry");
-        assert!(!alice_brier.contains_key("ab_f"), "self-channel ab_f must not appear in brier['alice']");
+        let alice: Value = read_observer(tc.run_dir.path(), "test", "alice");
+        let alice_brier = alice["brier"].as_object().expect("alice has a brier map");
+        assert!(!alice_brier.contains_key("ab_f"), "self-channel ab_f must not appear in alice's brier");
     }
 
     /// Observer has no belief for a real edge they're not an endpoint of: per the four-case table,
@@ -640,9 +643,8 @@ mod tests {
         handle(tc.ctx.clone(), Snapshot { target: NodeTarget::Identifier("alice".into()) }, CancellationToken::new())
             .await;
 
-        let raw = read_archive_entry(tc.run_dir.path(), "test", "brier.json");
-        let parsed: Value = serde_json::from_str(&raw).unwrap();
-        let entry = &parsed["brier"]["alice"]["bc_f"];
+        let alice: Value = read_observer(tc.run_dir.path(), "test", "alice");
+        let entry = &alice["brier"]["bc_f"];
         let got = entry["brier"].as_f64().expect("brier present for unknown-to-observer edge");
         assert!((got - 0.5).abs() < 1e-12, "expected 0.5, got {got}");
         // Alice has no incident channels in this fixture, so bob and carol are unreachable from alice →
@@ -668,9 +670,8 @@ mod tests {
         handle(tc.ctx.clone(), Snapshot { target: NodeTarget::Identifier("alice".into()) }, CancellationToken::new())
             .await;
 
-        let raw = read_archive_entry(tc.run_dir.path(), "test", "brier.json");
-        let parsed: Value = serde_json::from_str(&raw).unwrap();
-        let entry = &parsed["brier"]["alice"]["phantom"];
+        let alice: Value = read_observer(tc.run_dir.path(), "test", "alice");
+        let entry = &alice["brier"]["phantom"];
         let got = entry["brier"].as_f64().expect("brier present for phantom edge");
         // Mean of (P_i)² = (0.25 + 0.09) / 2 = 0.17.
         assert!((got - 0.17).abs() < 1e-12, "expected 0.17, got {got}");
@@ -696,10 +697,9 @@ mod tests {
         handle(tc.ctx.clone(), Snapshot { target: NodeTarget::Identifier("alice".into()) }, CancellationToken::new())
             .await;
 
-        let raw = read_archive_entry(tc.run_dir.path(), "test", "brier.json");
-        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        let alice: Value = read_observer(tc.run_dir.path(), "test", "alice");
         // alice→bob is alice's own channel (skipped). The remaining entry is bc_f.
-        let entry = &parsed["brier"]["alice"]["bc_f"];
+        let entry = &alice["brier"]["bc_f"];
         assert_eq!(entry["distance"].as_u64(), Some(1), "bob is 1 hop from alice; carol is 2");
         assert_eq!(entry["kind"].as_str(), Some("unknown"));
     }
@@ -719,10 +719,10 @@ mod tests {
         handle(tc.ctx.clone(), Snapshot { target: NodeTarget::Keyword(TargetKeyword::All) }, CancellationToken::new())
             .await;
 
-        let raw = read_archive_entry(tc.run_dir.path(), "test", "beliefs.json");
-        let parsed: Value = serde_json::from_str(&raw).unwrap();
-        let alice_map = parsed["beliefs"]["alice"].as_object().unwrap();
-        let bob_map = parsed["beliefs"]["bob"].as_object().unwrap();
+        let alice: Value = read_observer(tc.run_dir.path(), "test", "alice");
+        let bob: Value = read_observer(tc.run_dir.path(), "test", "bob");
+        let alice_map = alice["beliefs"].as_object().unwrap();
+        let bob_map = bob["beliefs"].as_object().unwrap();
         assert_eq!(alice_map.len(), 2);
         assert_eq!(bob_map.len(), 1);
         // Cross-pollination would be a bug — verify by channel-key presence.

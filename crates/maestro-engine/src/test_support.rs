@@ -343,7 +343,7 @@ impl NodeFactory for MockFactory {
 /// Read one entry from a snapshot `.tar.gz` archive into memory. Used by writer
 /// tests to verify the bundled JSON output without untaring to a temp directory.
 /// `entry_suffix` matches against `path.ends_with(...)` so callers can pass just
-/// the filename (e.g. `"beliefs.json"`).
+/// the filename (e.g. `"topology.json"` or `"observers/<observer>.json"`).
 pub fn read_snapshot_archive_entry(archive_path: &std::path::Path, entry_suffix: &str) -> Vec<u8> {
     let file = std::fs::File::open(archive_path).expect("snapshot archive must exist");
     let decoder = flate2::read::GzDecoder::new(file);
