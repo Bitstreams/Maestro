@@ -353,29 +353,36 @@ async fn race_schedule_against_timeout(
     (finishes, timed_out)
 }
 
-/// Best-effort; warns and returns on failure.
+/// Raise `RLIMIT_NOFILE` so a large run doesn't exhaust fds mid-bring-up. Best-effort. See SPEC §10.2.
 fn raise_fd_limit() {
     use nix::sys::resource::{Resource, getrlimit, setrlimit};
-    let target_soft: u64 = 4096;
-    match getrlimit(Resource::RLIMIT_NOFILE) {
-        Ok((_soft, hard)) => {
-            if hard < target_soft {
-                warn!(
-                    hard,
-                    target = target_soft,
-                    "RLIMIT_NOFILE hard cap below target; large experiments may exhaust fds"
-                );
-                return;
-            }
-            if let Err(e) = setrlimit(Resource::RLIMIT_NOFILE, target_soft, hard) {
-                warn!(error = %e, "could not raise RLIMIT_NOFILE soft limit");
-            } else {
-                info!(soft = target_soft, hard, "RLIMIT_NOFILE raised");
-            }
-        }
+    const DESIRED: u64 = 1_048_576;
+    let (_soft, hard) = match getrlimit(Resource::RLIMIT_NOFILE) {
+        Ok(limits) => limits,
         Err(e) => {
             warn!(error = %e, "getrlimit failed; not raising fd limit");
+            return;
         }
+    };
+    // Raising the hard cap needs CAP_SYS_RESOURCE (root); fall back to soft-up-to-hard otherwise.
+    let want = DESIRED.max(hard);
+    if setrlimit(Resource::RLIMIT_NOFILE, want, want).is_ok() {
+        info!(soft = want, hard = want, "RLIMIT_NOFILE raised");
+        return;
+    }
+    let soft = DESIRED.min(hard);
+    match setrlimit(Resource::RLIMIT_NOFILE, soft, hard) {
+        Ok(()) => {
+            info!(soft, hard, "RLIMIT_NOFILE soft limit raised to hard cap");
+            if hard < DESIRED {
+                warn!(
+                    hard,
+                    approx_node_ceiling = hard / 3,
+                    "raise the hard fd cap for larger experiments (see SPEC §10.2)"
+                );
+            }
+        }
+        Err(e) => warn!(error = %e, soft, hard, "could not raise RLIMIT_NOFILE"),
     }
 }
 

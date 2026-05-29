@@ -34,8 +34,8 @@ pub enum ContainerError {
     Exec(#[source] BollardError),
     #[error("readiness probe failed: {0}")]
     Readiness(String),
-    #[error("readiness probe timed out after {0:?}")]
-    ReadinessTimeout(Duration),
+    #[error("readiness probe timed out after {timeout:?}; last attempt: {last}")]
+    ReadinessTimeout { timeout: Duration, last: String },
     #[error("logs error: {0}")]
     Logs(#[source] BollardError),
     #[error("invalid configuration: {0}")]
@@ -393,9 +393,11 @@ fn port_bindings_map(ports: &[PortMapping]) -> HashMap<String, Option<Vec<PortBi
 
 async fn run_readiness_probe(container: &Container, probe: &ReadinessProbe) -> Result<(), ContainerError> {
     let started = std::time::Instant::now();
+    // Keep the last failure so a timeout reports the real cause, not just the elapsed time.
+    let mut last = String::from("no probe attempt completed");
     loop {
         if started.elapsed() > probe.timeout {
-            return Err(ContainerError::ReadinessTimeout(probe.timeout));
+            return Err(ContainerError::ReadinessTimeout { timeout: probe.timeout, last });
         }
         let command: Vec<&str> = probe.command.iter().map(String::as_str).collect();
         match container.exec(&command).await {
@@ -404,9 +406,16 @@ async fn run_readiness_probe(container: &Container, probe: &ReadinessProbe) -> R
                 return Ok(());
             }
             Ok(out) => {
+                let stderr = out.stderr.trim();
+                last = if stderr.is_empty() {
+                    format!("probe exit {}", out.exit_code)
+                } else {
+                    format!("probe exit {}: {stderr}", out.exit_code)
+                };
                 debug!(container = %container.name, exit = out.exit_code, "not yet ready");
             }
             Err(e) => {
+                last = format!("exec error: {e}");
                 warn!(container = %container.name, error = %e, "readiness probe error");
             }
         }
@@ -485,10 +494,14 @@ mod tests {
 
     #[test]
     fn readiness_probe_timeout_error_carries_duration() {
-        // The ContainerError::ReadinessTimeout variant carries the configured timeout so operators can see what was
-        // exceeded. Confirm Display surfaces it.
-        let err = ContainerError::ReadinessTimeout(Duration::from_secs(45));
+        // The ContainerError::ReadinessTimeout variant carries the configured timeout and the last failure
+        // detail so operators can see what was exceeded and why. Confirm Display surfaces both.
+        let err = ContainerError::ReadinessTimeout {
+            timeout: Duration::from_secs(45),
+            last: "exec error: too many open files".into(),
+        };
         let s = format!("{err}");
         assert!(s.contains("45"), "ReadinessTimeout display must mention the duration; got `{s}`");
+        assert!(s.contains("too many open files"), "ReadinessTimeout display must mention the last attempt; got `{s}`");
     }
 }

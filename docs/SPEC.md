@@ -865,7 +865,7 @@ maestro --experiment <path>
 
 The engine executes phases in order:
 
-1. **Initialize.** Parse CLI; raise `RLIMIT_NOFILE` soft to 4096; load experiment YAML; load topology GraphML; resolve the run directory; initialize tracing.
+1. **Initialize.** Parse CLI; raise `RLIMIT_NOFILE` (see *File descriptors* below); load experiment YAML; load topology GraphML; resolve the run directory; initialize tracing.
 2. **State.** Construct `Arc<RwLock<Network>>` seeded with the topology. Spawn the state task (§11.1). Open the events writer (§12.1) and the snapshot writer. Spawn the writer pump and reconcile consumer.
 3. **`ExperimentStarted`** event emitted.
 4. **Bring-up** (§10.3).
@@ -874,6 +874,8 @@ The engine executes phases in order:
 7. **`ExperimentStopped`** event emitted with reason `completed` or `max_duration`.
 8. **Tear-down.** For every registered node alias, `factory.decommission(alias)`.
 9. **Drain.** Drop all event senders; await the writer task to flush; return a `RunSummary`.
+
+**File descriptors.** Bring-up holds ~3 fds per node (event stream, client, transient Docker `exec`), so a 1000+ node run needs tens of thousands. Initialization raises the `RLIMIT_NOFILE` soft limit to the hard cap, and lifts the hard cap to 1,048,576 when privileged (root / `CAP_SYS_RESOURCE`). Running unprivileged under a low hard cap stalls bring-up once the cap is hit — a readiness probe times out — so raise it first: `ulimit -Hn`, systemd `LimitNOFILE=`, or `docker run --ulimit nofile=`.
 
 ### 10.3 Bring-up
 
