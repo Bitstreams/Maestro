@@ -153,6 +153,16 @@ where
     for amount in targets.values_mut() {
         *amount = crate::funding::target_msat(*amount, &funding);
     }
+    // Mine enough mature coins up front to cover the whole funding need. bitcoind's pre-mine leaves only ~1
+    // spendable coinbase (~50 BTC), but a single source can need hundreds, and funding order is
+    // nondeterministic — so a big source funded early would fail "insufficient funds". See SPEC §10.3.
+    const BTC_MSAT: u64 = 100_000_000_000;
+    let total_need: u64 = targets.values().sum();
+    if total_need > 50 * BTC_MSAT {
+        let premine = (total_need.div_ceil(50 * BTC_MSAT) + 120) as u32; // +100 maturity lag, +20 margin
+        info!(need_btc = total_need / BTC_MSAT, premine, "pre-mining mature coins to cover funding");
+        settlement.mine_blocks(premine, None).await.map_err(StartupError::Mine)?;
+    }
     for (alias, target_msat) in &targets {
         let Some(backend) = backends.get(alias) else { continue };
         crate::funding::top_up(alias, &backend, &settlement, *target_msat)
