@@ -109,7 +109,7 @@ impl SnapshotWriter {
 }
 
 async fn write_json_pretty<T: Serialize>(path: &Path, body: &T) -> io::Result<()> {
-    let json = serde_json::to_vec_pretty(body).map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+    let json = serde_json::to_vec_pretty(body).map_err(io::Error::other)?;
     tokio::fs::write(path, json).await
 }
 
@@ -136,8 +136,7 @@ mod tests {
         let writer = SnapshotWriter::new(dir.path(), Instant::now()).unwrap();
         let mut observed = HashMap::new();
         observed.insert("alice".into(), dummy_beliefs());
-        let relative_path =
-            writer.write("snap1", &empty_network(), observed, BrierByObserver::new()).await.unwrap();
+        let relative_path = writer.write("snap1", &empty_network(), observed, BrierByObserver::new()).await.unwrap();
         assert_eq!(relative_path, "snap1", "relative path is the directory name, not a single file");
         let task_dir = dir.path().join(&relative_path);
         assert!(task_dir.is_dir());
@@ -150,15 +149,13 @@ mod tests {
         .unwrap();
         assert_eq!(topology["task"], "snap1");
         assert!(topology["topology"].is_object());
-        let beliefs = serde_json::from_str::<serde_json::Value>(
-            &std::fs::read_to_string(task_dir.join("beliefs.json")).unwrap(),
-        )
-        .unwrap();
+        let beliefs =
+            serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(task_dir.join("beliefs.json")).unwrap())
+                .unwrap();
         assert!(beliefs["beliefs"]["alice"]["ab_f"].is_array());
-        let brier = serde_json::from_str::<serde_json::Value>(
-            &std::fs::read_to_string(task_dir.join("brier.json")).unwrap(),
-        )
-        .unwrap();
+        let brier =
+            serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(task_dir.join("brier.json")).unwrap())
+                .unwrap();
         assert!(brier["brier"].is_object());
     }
 
@@ -203,10 +200,8 @@ mod tests {
         let writer = SnapshotWriter::new(dir.path(), Instant::now()).unwrap();
         let mut brier = BrierByObserver::new();
         let mut alice_rows = HashMap::new();
-        alice_rows
-            .insert("ab_f".into(), EdgeBrier { brier: 0.25, distance: Some(1), kind: EdgeBrierKind::Matched });
-        alice_rows
-            .insert("phantom".into(), EdgeBrier { brier: 0.81, distance: None, kind: EdgeBrierKind::Phantom });
+        alice_rows.insert("ab_f".into(), EdgeBrier { brier: 0.25, distance: Some(1), kind: EdgeBrierKind::Matched });
+        alice_rows.insert("phantom".into(), EdgeBrier { brier: 0.81, distance: None, kind: EdgeBrierKind::Phantom });
         brier.insert("alice".into(), alice_rows);
         writer.write("snap1", &empty_network(), HashMap::new(), brier).await.unwrap();
         let raw = std::fs::read_to_string(dir.path().join("snap1").join("brier.json")).unwrap();

@@ -154,18 +154,25 @@ pub(crate) fn parse_channel_predicate_group(attr: &str, raw: &str) -> Result<Vec
 
 fn between_node(attr: &str, lo: &str, hi: &str) -> Result<Vec<NodePredicate>, String> {
     match attr {
-        "degree" | "out_degree" | "in_degree" => Ok(vec![
-            build_node_pred(attr, Comparison::AtLeast, lo)?,
-            build_node_pred(attr, Comparison::AtMost, hi)?,
-        ]),
+        "degree" | "out_degree" | "in_degree" => {
+            Ok(vec![build_node_pred(attr, Comparison::AtLeast, lo)?, build_node_pred(attr, Comparison::AtMost, hi)?])
+        }
         _ => Err(format!("`{attr}` does not support `between`; numeric attributes only")),
     }
 }
 
 fn between_channel(attr: &str, lo: &str, hi: &str) -> Result<Vec<ChannelPredicate>, String> {
     match attr {
-        "capacity" | "forwards_count" | "balance" | "fee_base" | "fee_per_million" | "htlc_minimum"
-        | "htlc_maximum" | "cltv_expiry_delta" | "max_accepted_htlcs" | "max_htlc_value_in_flight" => Ok(vec![
+        "capacity"
+        | "forwards_count"
+        | "balance"
+        | "fee_base"
+        | "fee_per_million"
+        | "htlc_minimum"
+        | "htlc_maximum"
+        | "cltv_expiry_delta"
+        | "max_accepted_htlcs"
+        | "max_htlc_value_in_flight" => Ok(vec![
             build_channel_pred(attr, Comparison::AtLeast, lo)?,
             build_channel_pred(attr, Comparison::AtMost, hi)?,
         ]),

@@ -211,19 +211,19 @@ fn collect_data(
 
     // Defaults first, then explicit <data key="X">value</data> overrides.
     for key in keys.values() {
-        if domain_filter.iter().any(|d| key.domain == *d || key.domain == "all") {
-            if let Some(def) = &key.default {
-                out.insert(key.name.clone(), def.clone());
-            }
+        if domain_filter.iter().any(|d| key.domain == *d || key.domain == "all")
+            && let Some(def) = &key.default
+        {
+            out.insert(key.name.clone(), def.clone());
         }
     }
 
     for d in elem.children().filter(|n| n.is_element() && n.tag_name().name() == "data") {
-        if let Some(key_identifier) = d.attribute("key") {
-            if let Some(key) = keys.get(key_identifier) {
-                let value = d.text().unwrap_or("").trim().to_string();
-                out.insert(key.name.clone(), value);
-            }
+        if let Some(key_identifier) = d.attribute("key")
+            && let Some(key) = keys.get(key_identifier)
+        {
+            let value = d.text().unwrap_or("").trim().to_string();
+            out.insert(key.name.clone(), value);
         }
     }
 
@@ -281,12 +281,12 @@ fn parse_raw_edge(elem: &roxmltree::Node, keys: &HashMap<String, KeyDecl>) -> Re
         return Err(LoadError::Malformed(format!("edge `{identifier}` is a self-loop ({source} → {destination})")));
     }
     // Channels are always directed; two edges per real BOLT channel.
-    if let Some(directed) = elem.attribute("directed") {
-        if directed == "false" {
-            return Err(LoadError::Unsupported(format!(
-                "edge `{identifier}` is undirected; channels must be directed (use two edges per payment channel)"
-            )));
-        }
+    if let Some(directed) = elem.attribute("directed")
+        && directed == "false"
+    {
+        return Err(LoadError::Unsupported(format!(
+            "edge `{identifier}` is undirected; channels must be directed (use two edges per payment channel)"
+        )));
     }
 
     let mut data = collect_data(elem, keys, &["edge"]);
@@ -335,10 +335,9 @@ fn take_parsed<T: std::str::FromStr>(
     key: &str,
     entity: &str,
 ) -> Result<T, LoadError> {
-    let raw = map.remove(key).ok_or_else(|| LoadError::Attribute {
-        entity: entity.into(),
-        detail: format!("missing required `{key}`"),
-    })?;
+    let raw = map
+        .remove(key)
+        .ok_or_else(|| LoadError::Attribute { entity: entity.into(), detail: format!("missing required `{key}`") })?;
     raw.parse::<T>().map_err(|_| LoadError::Attribute {
         entity: entity.into(),
         detail: format!("`{key}` must be {}, got `{raw}`", std::any::type_name::<T>()),
@@ -346,14 +345,11 @@ fn take_parsed<T: std::str::FromStr>(
 }
 
 fn take_bool(map: &mut HashMap<String, String>, key: &str, entity: &str) -> Result<bool, LoadError> {
-    let raw = map.remove(key).ok_or_else(|| LoadError::Attribute {
-        entity: entity.into(),
-        detail: format!("missing required `{key}`"),
-    })?;
-    parse_bool(&raw).map_err(|detail| LoadError::Attribute {
-        entity: entity.into(),
-        detail: format!("{key}: {detail}"),
-    })
+    let raw = map
+        .remove(key)
+        .ok_or_else(|| LoadError::Attribute { entity: entity.into(), detail: format!("missing required `{key}`") })?;
+    parse_bool(&raw)
+        .map_err(|detail| LoadError::Attribute { entity: entity.into(), detail: format!("{key}: {detail}") })
 }
 
 #[cfg(test)]
@@ -660,7 +656,7 @@ mod tests {
         assert!(!ab.policy.enabled);
         let ba = net.channels.get("ba").unwrap();
         assert_eq!(ba.policy.fee_base, 2000);
-        assert_eq!(ba.policy.enabled, false);
+        assert!(!ba.policy.enabled);
     }
 
     #[test]

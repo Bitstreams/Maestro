@@ -162,11 +162,7 @@ pub(crate) fn translate(event: &NetworkEvent, aliases: &AliasMap, network: &Netw
             .collect(),
         NetworkEvent::BalanceDelta { observer, delta, .. } => {
             let alias = pick_observer_direction(&bound, network, observer);
-            vec![NetworkEvent::BalanceDelta {
-                observer: observer.clone(),
-                channel: alias,
-                delta: *delta,
-            }]
+            vec![NetworkEvent::BalanceDelta { observer: observer.clone(), channel: alias, delta: *delta }]
         }
         NetworkEvent::BalanceSet { observer, balance, .. } => {
             let alias = pick_observer_direction(&bound, network, observer);
@@ -250,12 +246,8 @@ mod tests {
         let driver = EngineState::spawn_with_network(small_network(), AliasMap::new(), small_config());
         let tx = driver.state.events_sender();
 
-        tx.send(NetworkEvent::BalanceDelta {
-            observer: "test".into(),
-            channel: "ab_f".into(),
-            delta: 100_000,
-        })
-        .unwrap();
+        tx.send(NetworkEvent::BalanceDelta { observer: "test".into(), channel: "ab_f".into(), delta: 100_000 })
+            .unwrap();
 
         // Wait until the state task has had a chance to run.
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -421,11 +413,7 @@ mod tests {
         driver
             .state
             .events_sender()
-            .send(NetworkEvent::BalanceDelta {
-                observer: "alice".into(),
-                channel: "daemon-ab".into(),
-                delta: -10_000,
-            })
+            .send(NetworkEvent::BalanceDelta { observer: "alice".into(), channel: "daemon-ab".into(), delta: -10_000 })
             .unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -444,11 +432,7 @@ mod tests {
         driver
             .state
             .events_sender()
-            .send(NetworkEvent::BalanceDelta {
-                observer: "bob".into(),
-                channel: "daemon-ab".into(),
-                delta: 25_000,
-            })
+            .send(NetworkEvent::BalanceDelta { observer: "bob".into(), channel: "daemon-ab".into(), delta: 25_000 })
             .unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -493,7 +477,7 @@ mod tests {
             .send(NetworkEvent::ChannelOpened {
                 observer: "alice".into(),
                 channel: "ace570a6884c84e81ee2300c31c46f2075061b8666d269e4aeadb91f778027e7:0".into(),
-                source: String::new(), // ← marker for daemon-emitted ChannelOpened
+                source: String::new(),            // ← marker for daemon-emitted ChannelOpened
                 destination: "03abcdef00".into(), // peer pubkey
                 capacity: 1_000_000,
             })
@@ -517,11 +501,21 @@ mod tests {
         use maestro_types::{Implementation, Node};
         net.nodes.insert(
             "alice".into(),
-            Node { identifier: "alice".into(), implementation: Implementation::Cln, online: true, metadata: HashMap::new() },
+            Node {
+                identifier: "alice".into(),
+                implementation: Implementation::Cln,
+                online: true,
+                metadata: HashMap::new(),
+            },
         );
         net.nodes.insert(
             "bob".into(),
-            Node { identifier: "bob".into(), implementation: Implementation::Cln, online: true, metadata: HashMap::new() },
+            Node {
+                identifier: "bob".into(),
+                implementation: Implementation::Cln,
+                online: true,
+                metadata: HashMap::new(),
+            },
         );
         let driver = EngineState::spawn_with_network(net, AliasMap::new(), small_config());
 
@@ -530,8 +524,8 @@ mod tests {
             .events_sender()
             .send(NetworkEvent::ChannelOpened {
                 observer: "alice".into(),
-                channel: "e0".into(),         // user alias
-                source: "alice".into(),       // ← non-empty: synthetic
+                channel: "e0".into(),   // user alias
+                source: "alice".into(), // ← non-empty: synthetic
                 destination: "bob".into(),
                 capacity: 1_000_000,
             })
@@ -572,8 +566,8 @@ mod tests {
     /// shape against MockBackends and prove the fan-out happens.
     #[tokio::test]
     async fn reconcile_consumer_fans_out_to_every_backend() {
-        use crate::test_support::MockBackend;
         use crate::backends::BackendRegistry;
+        use crate::test_support::MockBackend;
 
         let backends = BackendRegistry::new();
         let alice = std::sync::Arc::new(MockBackend::new("pk-alice"));

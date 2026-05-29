@@ -67,4 +67,3 @@ pub async fn wait_for_balance(backend: &Arc<dyn NodeBackend>, target_msat: u64) 
         tokio::time::sleep(SETTLE_POLL_INTERVAL).await;
     }
 }
-

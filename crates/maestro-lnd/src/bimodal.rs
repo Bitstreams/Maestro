@@ -155,13 +155,7 @@ fn probability_formula(capacity: u64, success_amount: u64, fail_amount: u64, amo
     }
 
     let prob = numerator / renorm;
-    if prob > 1.0 {
-        1.0
-    } else if prob < 0.0 {
-        0.0
-    } else {
-        prob
-    }
+    prob.clamp(0.0, 1.0)
 }
 
 #[cfg(test)]
@@ -270,8 +264,7 @@ mod tests {
         assert!(aged > 0.5, "aged {aged} should still beat the prior at 500");
 
         // After many decay constants, success info essentially gone → P(500) ≈ 0.5 (no-history prior).
-        let very_old =
-            direct_probability(h, 500, 1000, 1000 + 100 * params.decay_time_seconds, params);
+        let very_old = direct_probability(h, 500, 1000, 1000 + 100 * params.decay_time_seconds, params);
         assert!((very_old - 0.5).abs() < 0.01, "got {very_old}");
     }
 
@@ -280,8 +273,7 @@ mod tests {
         let h = PairHistory { failure_amount: Some(600), failure_time: Some(1000), ..Default::default() };
         let params = params_small_scale();
         let fresh = direct_probability(h, 500, 1000, 1000, params);
-        let very_old =
-            direct_probability(h, 500, 1000, 1000 + 100 * params.decay_time_seconds, params);
+        let very_old = direct_probability(h, 500, 1000, 1000 + 100 * params.decay_time_seconds, params);
         assert!(very_old > fresh, "very_old {very_old} should be higher than fresh {fresh}");
         assert!((very_old - 0.5).abs() < 0.01, "got {very_old}");
     }

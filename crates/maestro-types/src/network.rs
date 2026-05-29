@@ -86,8 +86,8 @@ impl Network {
         if channel.closed {
             return false;
         }
-        let src_online = self.nodes.get(&channel.source).map_or(false, |n| n.online);
-        let dst_online = self.nodes.get(&channel.destination).map_or(false, |n| n.online);
+        let src_online = self.nodes.get(&channel.source).is_some_and(|n| n.online);
+        let dst_online = self.nodes.get(&channel.destination).is_some_and(|n| n.online);
         src_online && dst_online
     }
 
@@ -285,11 +285,7 @@ mod tests {
     #[test]
     fn apply_balance_delta_credits_and_bumps_forwards() {
         let mut n = populated();
-        let event = NetworkEvent::BalanceDelta {
-            observer: "test".into(),
-            channel: "ab_f".into(),
-            delta: 100_000,
-        };
+        let event = NetworkEvent::BalanceDelta { observer: "test".into(), channel: "ab_f".into(), delta: 100_000 };
         n.apply(&event);
         assert_eq!(n.channels.get("ab_f").unwrap().balance, 600_000);
         assert_eq!(n.channels.get("ab_f").unwrap().forwards_count, 1);
@@ -298,11 +294,7 @@ mod tests {
     #[test]
     fn apply_balance_delta_debits() {
         let mut n = populated();
-        n.apply(&NetworkEvent::BalanceDelta {
-            observer: "test".into(),
-            channel: "ab_f".into(),
-            delta: -50_000,
-        });
+        n.apply(&NetworkEvent::BalanceDelta { observer: "test".into(), channel: "ab_f".into(), delta: -50_000 });
         assert_eq!(n.channels.get("ab_f").unwrap().balance, 450_000);
         assert_eq!(n.channels.get("ab_f").unwrap().forwards_count, 1);
     }
@@ -311,11 +303,7 @@ mod tests {
     fn apply_balance_delta_accumulates_across_applies() {
         let mut n = populated();
         for _ in 0..5 {
-            n.apply(&NetworkEvent::BalanceDelta {
-                observer: "test".into(),
-                channel: "ab_f".into(),
-                delta: 1_000,
-            });
+            n.apply(&NetworkEvent::BalanceDelta { observer: "test".into(), channel: "ab_f".into(), delta: 1_000 });
         }
         assert_eq!(n.channels.get("ab_f").unwrap().balance, 505_000);
         assert_eq!(n.channels.get("ab_f").unwrap().forwards_count, 5);
@@ -325,22 +313,14 @@ mod tests {
     fn apply_balance_delta_saturates_on_underflow() {
         let mut n = populated();
         // 500k balance, debit 1M → saturates at 0.
-        n.apply(&NetworkEvent::BalanceDelta {
-            observer: "test".into(),
-            channel: "ab_f".into(),
-            delta: -1_000_000,
-        });
+        n.apply(&NetworkEvent::BalanceDelta { observer: "test".into(), channel: "ab_f".into(), delta: -1_000_000 });
         assert_eq!(n.channels.get("ab_f").unwrap().balance, 0);
     }
 
     #[test]
     fn apply_balance_delta_zero_delta_no_forward_bump() {
         let mut n = populated();
-        n.apply(&NetworkEvent::BalanceDelta {
-            observer: "test".into(),
-            channel: "ab_f".into(),
-            delta: 0,
-        });
+        n.apply(&NetworkEvent::BalanceDelta { observer: "test".into(), channel: "ab_f".into(), delta: 0 });
         assert_eq!(n.channels.get("ab_f").unwrap().forwards_count, 0);
     }
 

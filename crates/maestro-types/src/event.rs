@@ -138,11 +138,7 @@ mod tests {
 
     #[test]
     fn balance_delta_round_trips() {
-        let e = NetworkEvent::BalanceDelta {
-            observer: "test".into(),
-            channel: "ab_f".into(),
-            delta: -12_345,
-        };
+        let e = NetworkEvent::BalanceDelta { observer: "test".into(), channel: "ab_f".into(), delta: -12_345 };
         let s = serde_json::to_string(&e).unwrap();
         let back: NetworkEvent = serde_json::from_str(&s).unwrap();
         assert_eq!(e, back);
@@ -165,11 +161,7 @@ mod tests {
 
     #[test]
     fn balance_delta_kind_tag() {
-        let e = NetworkEvent::BalanceDelta {
-            observer: "test".into(),
-            channel: "x".into(),
-            delta: 100,
-        };
+        let e = NetworkEvent::BalanceDelta { observer: "test".into(), channel: "x".into(), delta: 100 };
         let s = serde_json::to_string(&e).unwrap();
         assert!(s.contains("\"kind\":\"balance_delta\""), "got {s}");
     }

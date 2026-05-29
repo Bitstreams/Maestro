@@ -58,8 +58,10 @@ mod tests {
     fn output_index_xors_last_two_bytes_big_endian() {
         // 4660 == 0x1234
         assert_eq!(
-            channel_identifier_from_channel_point("0000000000000000000000000000000000000000000000000000000000000000:4660")
-                .unwrap(),
+            channel_identifier_from_channel_point(
+                "0000000000000000000000000000000000000000000000000000000000000000:4660"
+            )
+            .unwrap(),
             "0000000000000000000000000000000000000000000000000000000000001234",
         );
     }

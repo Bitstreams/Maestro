@@ -105,10 +105,7 @@ pub async fn handle_remove_node(ctx: ActionContext, action: RemoveNode, cancel: 
         }
         // Flag offline so target resolution / payment pool stop picking the removed node. The node entry stays in
         // Network.nodes (no NodeRemoved event variant in v1); the offline flag is sufficient for filtering.
-        let _ = ctx.events_sender.send(NetworkEvent::NodeWentOffline {
-            observer: alias.clone(),
-            node: alias,
-        });
+        let _ = ctx.events_sender.send(NetworkEvent::NodeWentOffline { observer: alias.clone(), node: alias });
     }
     ActionOutcome::Completed
 }
@@ -162,10 +159,7 @@ pub async fn handle_start_node(ctx: ActionContext, action: StartNode, cancel: Ca
                 // Flip Network.nodes[alias].online = true so target resolution / payment pool sees the node as
                 // routable. `Network::apply(NodeCameOnline)` is a no-op if the node isn't already in the topology
                 // (start_node only operates on existing nodes — add_node is a separate handler).
-                let _ = ctx.events_sender.send(NetworkEvent::NodeCameOnline {
-                    observer: alias.clone(),
-                    node: alias,
-                });
+                let _ = ctx.events_sender.send(NetworkEvent::NodeCameOnline { observer: alias.clone(), node: alias });
             }
             Err(e) => {
                 error!(error = %e, node = %alias, "StartNode: factory.provision failed");
@@ -224,10 +218,7 @@ pub async fn handle_stop_node(ctx: ActionContext, action: StopNode, cancel: Canc
         // Flip Network.nodes[alias].online = false. Pair with the StartNode emission so target resolution and
         // payment-pool filtering see live truth. Idempotent on replay: NodeWentOffline only mutates an existing
         // node's `online` field; missing nodes are silently ignored.
-        let _ = ctx.events_sender.send(NetworkEvent::NodeWentOffline {
-            observer: alias.clone(),
-            node: alias,
-        });
+        let _ = ctx.events_sender.send(NetworkEvent::NodeWentOffline { observer: alias.clone(), node: alias });
     }
     ActionOutcome::Completed
 }
@@ -552,7 +543,11 @@ mod tests {
         let second_pk = tc.ctx.backends.get("alice").unwrap().identifier().await.unwrap();
 
         assert_eq!(first_pk, second_pk, "duplicate add must keep the same identity");
-        assert_eq!(tc.factory.provision_count("alice"), 2, "factory is called twice but returns the same cached backend");
+        assert_eq!(
+            tc.factory.provision_count("alice"),
+            2,
+            "factory is called twice but returns the same cached backend"
+        );
     }
 
     /// RemoveNode on an unknown alias is a silent no-op — must not panic, must not touch other backends.
@@ -586,10 +581,7 @@ mod tests {
         .await;
 
         assert_eq!(tc.factory.crashed(), vec!["alice".to_string()]);
-        assert!(
-            tc.factory.graceful_stopped().is_empty(),
-            "graceful_stop must NOT fire under StopMode::Crash"
-        );
+        assert!(tc.factory.graceful_stopped().is_empty(), "graceful_stop must NOT fire under StopMode::Crash");
     }
 
     /// StopNode already-cancelled returns Cancelled, makes no backend / factory calls.
@@ -654,10 +646,10 @@ mod tests {
 
         let mut saw_offline_for_alice = false;
         while let Ok(ev) = sub.try_recv() {
-            if let NetworkEvent::NodeWentOffline { node, .. } = ev {
-                if node == "alice" {
-                    saw_offline_for_alice = true;
-                }
+            if let NetworkEvent::NodeWentOffline { node, .. } = ev
+                && node == "alice"
+            {
+                saw_offline_for_alice = true;
             }
         }
         assert!(saw_offline_for_alice, "stop_node must emit NodeWentOffline so Network.online tracks reality");

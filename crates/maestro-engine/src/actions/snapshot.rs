@@ -209,10 +209,7 @@ fn mean_squared_error<I: Iterator<Item = (f64, f64)>>(pairs: I) -> f64 {
 /// - both endpoints are in a different connected component than the observer.
 fn distance_to_edge(ground_truth: Option<&Channel>, distances: &HashMap<&str, u32>) -> Option<u32> {
     let c = ground_truth?;
-    [c.source.as_str(), c.destination.as_str()]
-        .into_iter()
-        .filter_map(|n| distances.get(n).copied())
-        .min()
+    [c.source.as_str(), c.destination.as_str()].into_iter().filter_map(|n| distances.get(n).copied()).min()
 }
 
 #[cfg(test)]
@@ -268,12 +265,8 @@ mod tests {
         alice.set_snapshot_response(dummy_beliefs(&["ab_f", "ac_f"]));
         bob.set_snapshot_response(dummy_beliefs(&["ab_b"]));
 
-        handle(
-            tc.ctx.clone(),
-            Snapshot { target: NodeTarget::Keyword(TargetKeyword::All) },
-            CancellationToken::new(),
-        )
-        .await;
+        handle(tc.ctx.clone(), Snapshot { target: NodeTarget::Keyword(TargetKeyword::All) }, CancellationToken::new())
+            .await;
 
         // test_support builds an ActionContext with `task_path = "test"`, so the files live under `test/`.
         let path = tc.run_dir.path().join("test").join("beliefs.json");
@@ -342,12 +335,8 @@ mod tests {
         );
         alice.set_snapshot_response(scripted);
 
-        handle(
-            tc.ctx.clone(),
-            Snapshot { target: NodeTarget::Identifier("alice".into()) },
-            CancellationToken::new(),
-        )
-        .await;
+        handle(tc.ctx.clone(), Snapshot { target: NodeTarget::Identifier("alice".into()) }, CancellationToken::new())
+            .await;
 
         // Load both on-disk artifacts and reconstruct an analysis-style join.
         let task_dir = tc.run_dir.path().join("test");
@@ -356,10 +345,12 @@ mod tests {
         let topology: Value = serde_json::from_str(&topology_raw).expect("topology must be valid JSON");
         let beliefs: Value = serde_json::from_str(&beliefs_raw).expect("beliefs must be valid JSON");
 
-        let ground_truth_balance = topology["topology"]["channels"]["ab_f"]["balance"]
-            .as_u64()
-            .expect("ground-truth balance must round-trip");
-        assert_eq!(ground_truth_balance, BALANCE, "topology.channels[ab_f].balance must match the configured ground truth");
+        let ground_truth_balance =
+            topology["topology"]["channels"]["ab_f"]["balance"].as_u64().expect("ground-truth balance must round-trip");
+        assert_eq!(
+            ground_truth_balance, BALANCE,
+            "topology.channels[ab_f].balance must match the configured ground truth"
+        );
 
         let probabilities =
             beliefs["beliefs"]["alice"]["ab_f"].as_array().expect("alice's belief for ab_f must be present");
@@ -442,12 +433,8 @@ mod tests {
         }
         let _ = tc.ctx.aliases.bind_node("bob", "pk-bob-empty");
 
-        handle(
-            tc.ctx.clone(),
-            Snapshot { target: NodeTarget::Keyword(TargetKeyword::All) },
-            CancellationToken::new(),
-        )
-        .await;
+        handle(tc.ctx.clone(), Snapshot { target: NodeTarget::Keyword(TargetKeyword::All) }, CancellationToken::new())
+            .await;
 
         let raw = std::fs::read_to_string(tc.run_dir.path().join("test").join("beliefs.json")).unwrap();
         let parsed: Value = serde_json::from_str(&raw).unwrap();
@@ -463,12 +450,8 @@ mod tests {
     async fn snapshot_no_observers_produces_no_file() {
         let tc = build_test_ctx(Network::new(), None);
         let mut sub = tc.ctx.events_sender.subscribe();
-        handle(
-            tc.ctx.clone(),
-            Snapshot { target: NodeTarget::Identifier("nope".into()) },
-            CancellationToken::new(),
-        )
-        .await;
+        handle(tc.ctx.clone(), Snapshot { target: NodeTarget::Identifier("nope".into()) }, CancellationToken::new())
+            .await;
         assert!(!tc.run_dir.path().join("test").exists());
         let mut pointer_seen = false;
         while let Ok(ev) = sub.try_recv() {
@@ -493,12 +476,8 @@ mod tests {
         alice.set_balances_response(vec![("daemon-ab".into(), 750_000)]);
         alice.set_snapshot_response(dummy_beliefs(&["ab_f"]));
 
-        handle(
-            tc.ctx.clone(),
-            Snapshot { target: NodeTarget::Identifier("alice".into()) },
-            CancellationToken::new(),
-        )
-        .await;
+        handle(tc.ctx.clone(), Snapshot { target: NodeTarget::Identifier("alice".into()) }, CancellationToken::new())
+            .await;
 
         let raw = std::fs::read_to_string(tc.run_dir.path().join("test").join("topology.json")).unwrap();
         let parsed: Value = serde_json::from_str(&raw).unwrap();
@@ -513,7 +492,7 @@ mod tests {
     }
 
     fn test_channel(id: &str, source: &str, destination: &str, capacity: u64, balance: u64) -> maestro_types::Channel {
-        use maestro_types::{ChannelPolicy, Channel};
+        use maestro_types::{Channel, ChannelPolicy};
         use std::collections::HashMap as HMap;
         Channel {
             identifier: id.into(),
@@ -592,12 +571,8 @@ mod tests {
         scripted.insert("ab_f".into(), vec![sample(1, 1.0)]);
         alice.set_snapshot_response(scripted);
 
-        handle(
-            tc.ctx.clone(),
-            Snapshot { target: NodeTarget::Identifier("alice".into()) },
-            CancellationToken::new(),
-        )
-        .await;
+        handle(tc.ctx.clone(), Snapshot { target: NodeTarget::Identifier("alice".into()) }, CancellationToken::new())
+            .await;
 
         let raw = std::fs::read_to_string(tc.run_dir.path().join("test").join("brier.json")).unwrap();
         let parsed: Value = serde_json::from_str(&raw).unwrap();
@@ -621,12 +596,8 @@ mod tests {
         // Alice has no beliefs at all.
         alice.set_snapshot_response(ChannelBeliefs::new());
 
-        handle(
-            tc.ctx.clone(),
-            Snapshot { target: NodeTarget::Identifier("alice".into()) },
-            CancellationToken::new(),
-        )
-        .await;
+        handle(tc.ctx.clone(), Snapshot { target: NodeTarget::Identifier("alice".into()) }, CancellationToken::new())
+            .await;
 
         let raw = std::fs::read_to_string(tc.run_dir.path().join("test").join("brier.json")).unwrap();
         let parsed: Value = serde_json::from_str(&raw).unwrap();
@@ -653,12 +624,8 @@ mod tests {
         scripted.insert("phantom".into(), vec![sample(1, 0.5), sample(2, 0.3)]);
         alice.set_snapshot_response(scripted);
 
-        handle(
-            tc.ctx.clone(),
-            Snapshot { target: NodeTarget::Identifier("alice".into()) },
-            CancellationToken::new(),
-        )
-        .await;
+        handle(tc.ctx.clone(), Snapshot { target: NodeTarget::Identifier("alice".into()) }, CancellationToken::new())
+            .await;
 
         let raw = std::fs::read_to_string(tc.run_dir.path().join("test").join("brier.json")).unwrap();
         let parsed: Value = serde_json::from_str(&raw).unwrap();
@@ -685,12 +652,8 @@ mod tests {
         // Alice has no belief about bc_f — exercises the unknown-to-observer path while still recording distance.
         alice.set_snapshot_response(ChannelBeliefs::new());
 
-        handle(
-            tc.ctx.clone(),
-            Snapshot { target: NodeTarget::Identifier("alice".into()) },
-            CancellationToken::new(),
-        )
-        .await;
+        handle(tc.ctx.clone(), Snapshot { target: NodeTarget::Identifier("alice".into()) }, CancellationToken::new())
+            .await;
 
         let raw = std::fs::read_to_string(tc.run_dir.path().join("test").join("brier.json")).unwrap();
         let parsed: Value = serde_json::from_str(&raw).unwrap();
@@ -712,12 +675,8 @@ mod tests {
         alice.set_snapshot_response(dummy_beliefs(&["ab_f", "ab_b"]));
         bob.set_snapshot_response(dummy_beliefs(&["cd_f"]));
 
-        handle(
-            tc.ctx.clone(),
-            Snapshot { target: NodeTarget::Keyword(TargetKeyword::All) },
-            CancellationToken::new(),
-        )
-        .await;
+        handle(tc.ctx.clone(), Snapshot { target: NodeTarget::Keyword(TargetKeyword::All) }, CancellationToken::new())
+            .await;
 
         let raw = std::fs::read_to_string(tc.run_dir.path().join("test").join("beliefs.json")).unwrap();
         let parsed: Value = serde_json::from_str(&raw).unwrap();

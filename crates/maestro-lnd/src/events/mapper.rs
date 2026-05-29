@@ -75,9 +75,7 @@ fn map_open_channel(observer: &str, channel: Option<&Value>, resolver: &ChannelI
     // Resolve to `channel_point` (canonical funding outpoint), then derive the BOLT 2 `channel_id` — the
     // cross-backend shape the engine's AliasMap is keyed by. Emitting any other shape would force-leak the
     // daemon's native identifier into events.jsonl.
-    let outpoint = channel_point
-        .map(str::to_string)
-        .or_else(|| short_channel_identifier.map(|s| resolver.resolve(s)));
+    let outpoint = channel_point.map(str::to_string).or_else(|| short_channel_identifier.map(|s| resolver.resolve(s)));
 
     let (Some(outpoint), Some(peer), Some(capacity_sat)) = (outpoint, peer, capacity_sat) else {
         return Vec::new();

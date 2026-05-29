@@ -42,11 +42,8 @@ pub(crate) async fn compose(
         Err(_) => HashMap::new(),
     };
 
-    let by_endpoints: HashMap<(String, String), String> = network
-        .channels
-        .values()
-        .map(|c| ((c.source.clone(), c.destination.clone()), c.identifier.clone()))
-        .collect();
+    let by_endpoints: HashMap<(String, String), String> =
+        network.channels.values().map(|c| ((c.source.clone(), c.destination.clone()), c.identifier.clone())).collect();
 
     let mut beliefs: ChannelBeliefs = HashMap::with_capacity(edges.channels.len());
     for edge in edges.channels {
@@ -62,10 +59,8 @@ pub(crate) async fn compose(
         let Some(channel_identifier) = by_endpoints.get(&(source_alias, destination_alias)).cloned() else {
             continue;
         };
-        let (floor, ceiling) = bounds
-            .get(&format!("{}/{}", edge.short_channel_id, edge.direction))
-            .copied()
-            .unwrap_or((0, capacity));
+        let (floor, ceiling) =
+            bounds.get(&format!("{}/{}", edge.short_channel_id, edge.direction)).copied().unwrap_or((0, capacity));
         let probabilities = linear_sweep(capacity, SAMPLE_COUNT)
             .into_iter()
             .map(|amount| ProbabilitySample { amount, probability: askrene_p_success(floor, ceiling, amount) })

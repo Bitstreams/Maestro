@@ -16,8 +16,8 @@ use maestro_engine::actions::lifecycle::NodeFactory;
 use maestro_engine::host::bitcoind::BitcoindContainer;
 use maestro_engine::host::cln_factory::ClnFactory;
 use maestro_engine::host::lnd_factory::LndFactory;
-use maestro_engine::host::router::FactoryRouter;
 use maestro_engine::host::net::{CONTAINER_NAME_PREFIX, HostConfig};
+use maestro_engine::host::router::FactoryRouter;
 use maestro_engine::{Engine, EngineConfig, StateConfig, resolve_topology_path};
 use maestro_experiment::deserialize_duration;
 

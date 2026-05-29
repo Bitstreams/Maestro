@@ -113,7 +113,6 @@ impl AliasMap {
             .map(|s| s.iter().cloned().collect())
             .unwrap_or_default()
     }
-
 }
 
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
@@ -256,8 +255,7 @@ mod tests {
                     for i in 0..WRITES {
                         let alias = format!("n{i}");
                         if let Some(pk) = m.node_identifier_of(&alias) {
-                            let back =
-                                m.alias_of(&pk).expect("reverse lookup must succeed for bound alias");
+                            let back = m.alias_of(&pk).expect("reverse lookup must succeed for bound alias");
                             assert_eq!(back, alias, "bidirectional map disagrees: {alias} ↔ {pk} ↔ {back}");
                         }
                     }
@@ -309,5 +307,4 @@ mod tests {
         assert_eq!(wins.load(Ordering::Relaxed), 1, "exactly one thread should win the alias race");
         assert_eq!(conflicts.load(Ordering::Relaxed), THREADS - 1);
     }
-
 }

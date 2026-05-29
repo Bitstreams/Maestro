@@ -135,10 +135,10 @@ mod tests {
 
     #[test]
     fn sample_from_constant_is_constant() {
-        let d = Distribution::Constant(3.14);
+        let d = Distribution::Constant(2.5);
         let mut rng = ChaCha20Rng::seed_from_u64(0);
         for _ in 0..5 {
-            assert_eq!(d.sample(&mut rng), 3.14);
+            assert_eq!(d.sample(&mut rng), 2.5);
         }
     }
 

@@ -139,13 +139,13 @@ impl HttpClient {
 
         // LND error envelopes can show up with either 4xx/5xx + JSON body, or — for gRPC-gateway shaped errors — even
         // with 200 and an `error` field. Try the error shape first.
-        if let Ok(env) = serde_json::from_slice::<ErrorEnvelope>(&bytes) {
-            if env.is_error() {
-                return Err(HttpError::Rpc {
-                    code: env.code.unwrap_or(status.as_u16() as i64),
-                    message: env.message.or(env.error).unwrap_or_default(),
-                });
-            }
+        if let Ok(env) = serde_json::from_slice::<ErrorEnvelope>(&bytes)
+            && env.is_error()
+        {
+            return Err(HttpError::Rpc {
+                code: env.code.unwrap_or(status.as_u16() as i64),
+                message: env.message.or(env.error).unwrap_or_default(),
+            });
         }
 
         if !status.is_success() {

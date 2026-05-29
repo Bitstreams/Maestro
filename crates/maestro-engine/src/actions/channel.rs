@@ -137,15 +137,13 @@ pub async fn handle_close(ctx: ActionContext, action: CloseChannel, cancel: Canc
 
     // Emit ChannelClosed for both directions. The alias binding stays — closed channels don't get new events
     // from the daemon, and `Network::apply(ChannelClosed)` flips the `closed` flag so analysis can filter.
-    let _ = ctx.events_sender.send(NetworkEvent::ChannelClosed {
-        observer: this.source.clone(),
-        channel: action.identifier.clone(),
-    });
+    let _ = ctx
+        .events_sender
+        .send(NetworkEvent::ChannelClosed { observer: this.source.clone(), channel: action.identifier.clone() });
     if let Some(partner_alias) = partner_alias {
-        let _ = ctx.events_sender.send(NetworkEvent::ChannelClosed {
-            observer: this.destination.clone(),
-            channel: partner_alias.clone(),
-        });
+        let _ = ctx
+            .events_sender
+            .send(NetworkEvent::ChannelClosed { observer: this.destination.clone(), channel: partner_alias.clone() });
     }
     ActionOutcome::Completed
 }
@@ -441,7 +439,8 @@ mod tests {
         let token = CancellationToken::new();
         token.cancel();
         let outcome =
-            handle_close(tc.ctx.clone(), CloseChannel { identifier: "ab_f".into(), kind: Close::Cooperative }, token).await;
+            handle_close(tc.ctx.clone(), CloseChannel { identifier: "ab_f".into(), kind: Close::Cooperative }, token)
+                .await;
         assert_eq!(outcome, ActionOutcome::Cancelled);
         assert_eq!(alice.calls().close_channel.len(), 0, "cancelled close must not dispatch");
     }
@@ -702,8 +701,14 @@ mod tests {
             SetChannelPolicy { fee_base: Some(2_000), ..empty_set_policy(ChannelTarget::Identifier("ab".into())) },
             SetChannelPolicy { fee_per_million: Some(50), ..empty_set_policy(ChannelTarget::Identifier("ab".into())) },
             SetChannelPolicy { htlc_minimum: Some(1_500), ..empty_set_policy(ChannelTarget::Identifier("ab".into())) },
-            SetChannelPolicy { htlc_maximum: Some(900_000), ..empty_set_policy(ChannelTarget::Identifier("ab".into())) },
-            SetChannelPolicy { cltv_expiry_delta: Some(72), ..empty_set_policy(ChannelTarget::Identifier("ab".into())) },
+            SetChannelPolicy {
+                htlc_maximum: Some(900_000),
+                ..empty_set_policy(ChannelTarget::Identifier("ab".into()))
+            },
+            SetChannelPolicy {
+                cltv_expiry_delta: Some(72),
+                ..empty_set_policy(ChannelTarget::Identifier("ab".into()))
+            },
             SetChannelPolicy { enabled: Some(false), ..empty_set_policy(ChannelTarget::Identifier("ab".into())) },
         ];
         for a in actions {
@@ -801,7 +806,11 @@ mod tests {
         )
         .await;
 
-        assert_eq!(alice.calls().update_policy.len(), 0, "ab's capacity is below threshold — alice should not be touched");
+        assert_eq!(
+            alice.calls().update_policy.len(),
+            0,
+            "ab's capacity is below threshold — alice should not be touched"
+        );
         let bob_calls = bob.calls();
         assert_eq!(bob_calls.update_policy.len(), 1);
         assert_eq!(bob_calls.update_policy[0].channel, "d-bc");
@@ -868,10 +877,7 @@ mod tests {
 
         handle_set_policy(
             tc.ctx.clone(),
-            SetChannelPolicy {
-                fee_base: Some(42),
-                ..empty_set_policy(ChannelTarget::Keyword(TargetKeyword::All))
-            },
+            SetChannelPolicy { fee_base: Some(42), ..empty_set_policy(ChannelTarget::Keyword(TargetKeyword::All)) },
             CancellationToken::new(),
         )
         .await;
@@ -895,10 +901,7 @@ mod tests {
 
         handle_set_policy(
             tc.ctx.clone(),
-            SetChannelPolicy {
-                fee_base: Some(7),
-                ..empty_set_policy(ChannelTarget::Keyword(TargetKeyword::All))
-            },
+            SetChannelPolicy { fee_base: Some(7), ..empty_set_policy(ChannelTarget::Keyword(TargetKeyword::All)) },
             CancellationToken::new(),
         )
         .await;

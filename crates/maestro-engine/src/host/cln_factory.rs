@@ -217,10 +217,10 @@ log-level=info
         }
         // Final teardown — remove the volume too (graceful_stop preserves it).
         let node_dir = self.work_root.join(alias);
-        if node_dir.exists() {
-            if let Err(e) = tokio::fs::remove_dir_all(&node_dir).await {
-                warn!(error = %e, alias, dir = %node_dir.display(), "CLN volume cleanup failed");
-            }
+        if node_dir.exists()
+            && let Err(e) = tokio::fs::remove_dir_all(&node_dir).await
+        {
+            warn!(error = %e, alias, dir = %node_dir.display(), "CLN volume cleanup failed");
         }
         Ok(())
     }

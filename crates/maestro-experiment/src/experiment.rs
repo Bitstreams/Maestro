@@ -148,13 +148,8 @@ impl TryFrom<RawExperiment> for Experiment {
                         ));
                     }
                 }
-                Action::SetChannelPolicy(s) => {
-                    if !s.has_any_field() {
-                        errs.push(format!(
-                            "task `{}` set_channel_policy must set at least one policy field",
-                            task.name
-                        ));
-                    }
+                Action::SetChannelPolicy(s) if !s.has_any_field() => {
+                    errs.push(format!("task `{}` set_channel_policy must set at least one policy field", task.name));
                 }
                 _ => {}
             }
@@ -199,10 +194,10 @@ fn validate_payment(p: &Payment, task_name: &str, errs: &mut ValidationErrors) {
              count is only meaningful for streaming payments"
         ));
     }
-    if let Some(rate) = p.rate {
-        if !rate.is_finite() || rate <= 0.0 {
-            errs.push(format!("task `{task_name}` payment rate must be finite and positive, got {rate}"));
-        }
+    if let Some(rate) = p.rate
+        && (!rate.is_finite() || rate <= 0.0)
+    {
+        errs.push(format!("task `{task_name}` payment rate must be finite and positive, got {rate}"));
     }
     if matches!(p.source, NodeTarget::Keyword(TargetKeyword::All))
         || matches!(p.destination, NodeTarget::Keyword(TargetKeyword::All))
@@ -226,10 +221,10 @@ fn check_acyclic(tasks: &[Task], errs: &mut ValidationErrors) {
     let mut colors: HashMap<&str, Color> = tasks.iter().map(|t| (t.name.as_str(), Color::White)).collect();
 
     for task in tasks {
-        if colors[task.name.as_str()] == Color::White {
-            if let Err(cycle) = dfs(task.name.as_str(), &by_name, &mut colors) {
-                errs.push(format!("start/stop dependency cycle: {}", cycle.join(" -> ")));
-            }
+        if colors[task.name.as_str()] == Color::White
+            && let Err(cycle) = dfs(task.name.as_str(), &by_name, &mut colors)
+        {
+            errs.push(format!("start/stop dependency cycle: {}", cycle.join(" -> ")));
         }
     }
 

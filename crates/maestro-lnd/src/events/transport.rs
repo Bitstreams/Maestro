@@ -9,8 +9,8 @@
 //! Steady-state balance changes are signed `BalanceDelta`s. `BalanceSet` is reconcile-only — startup and broadcast
 //! `Lagged` recovery.
 
-use crate::events::reconcile;
 use crate::events::htlc_tracker::HtlcTracker;
+use crate::events::reconcile;
 use crate::events::resolver::ChannelIdResolver;
 use crate::events::{mapper, mapper::Source, streaming};
 use crate::http::{HttpClient, HttpError};

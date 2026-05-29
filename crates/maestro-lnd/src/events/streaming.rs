@@ -244,7 +244,7 @@ mod tests {
     #[tokio::test]
     async fn line_stream_propagates_error() {
         let chunks: Vec<Result<bytes::Bytes, std::io::Error>> =
-            vec![Ok(bytes::Bytes::from("ok\n")), Err(std::io::Error::new(std::io::ErrorKind::Other, "boom"))];
+            vec![Ok(bytes::Bytes::from("ok\n")), Err(std::io::Error::other("boom"))];
         let s = LineStream::new(stream::iter(chunks));
         let mut s = std::pin::pin!(s);
         let first = s.next().await.unwrap().unwrap();

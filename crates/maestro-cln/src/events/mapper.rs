@@ -82,9 +82,8 @@ fn map_channel_opened(observer: &str, payload: &Value, resolver: &ChannelIdentif
     // through the cache, then to the raw `funding_txid` as a last resort. Either way, the engine's
     // `translate()` then maps this to the bound user alias and drops the event (ChannelOpened from a daemon
     // is already covered by the synthetic event bring-up emits with full source/destination).
-    let identifier = channel_identifier
-        .map(str::to_string)
-        .or_else(|| funding_transaction_identifier.map(|t| resolver.resolve(t)));
+    let identifier =
+        channel_identifier.map(str::to_string).or_else(|| funding_transaction_identifier.map(|t| resolver.resolve(t)));
     let (Some(peer), Some(identifier), Some(capacity)) = (peer, identifier, capacity) else {
         return Vec::new();
     };
@@ -99,7 +98,11 @@ fn map_channel_opened(observer: &str, payload: &Value, resolver: &ChannelIdentif
     }]
 }
 
-fn map_channel_state_changed(observer: &str, payload: &Value, resolver: &ChannelIdentifierResolver) -> Vec<NetworkEvent> {
+fn map_channel_state_changed(
+    observer: &str,
+    payload: &Value,
+    resolver: &ChannelIdentifierResolver,
+) -> Vec<NetworkEvent> {
     // Cache the alternate-shape → canonical mapping whenever the payload carries both identifiers, regardless
     // of state. This is the most reliable population path for the resolver: every channel passes through
     // CHANNELD_NORMAL (and later states) and the payload then carries both shapes.

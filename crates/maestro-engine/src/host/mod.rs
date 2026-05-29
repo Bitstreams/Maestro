@@ -7,13 +7,13 @@
 //!
 //! ## Decisions
 //! - One Docker network per run (`maestro-<run-id>`). Containers join by
-//!  alias; host reaches via `127.0.0.1:<host_port>`.
+//!   alias; host reaches via `127.0.0.1:<host_port>`.
 //! - Sequential port allocation from a base. Operator picks a clean base.
 //! - Per-container ephemeral volumes in `/tmp/maestro-<run-id>`,
-//!  cleaned on `decommission` (best effort).
+//!   cleaned on `decommission` (best effort).
 //! - Image tags (overridable via `HostConfig`):
-//!  `bitcoin/bitcoin:27.0`, `elementsproject/lightningd:v25.05`,
-//!  `lightninglabs/lnd:v0.20.1-beta`.
+//!   `bitcoin/bitcoin:27.0`, `elementsproject/lightningd:v25.05`,
+//!   `lightninglabs/lnd:v0.20.1-beta`.
 //!
 //! ## What this doesn't do
 //! - Pre-validate Docker reachability (errors on first call).

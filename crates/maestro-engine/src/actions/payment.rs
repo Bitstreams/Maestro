@@ -46,9 +46,8 @@ pub async fn handle(ctx: ActionContext, action: Payment, cancel: CancellationTok
         ids.sort();
         ids
     };
-    let filter_active = |ids: Vec<String>| -> Vec<String> {
-        ids.into_iter().filter(|id| active.contains(id)).collect()
-    };
+    let filter_active =
+        |ids: Vec<String>| -> Vec<String> { ids.into_iter().filter(|id| active.contains(id)).collect() };
     let to_pool = |t: &NodeTarget| match t {
         NodeTarget::Identifier(_) => resolve_nodes(t, &net),
         NodeTarget::Keyword(TargetKeyword::Any) => filter_active(any_pool()),
@@ -119,11 +118,11 @@ pub async fn handle(ctx: ActionContext, action: Payment, cancel: CancellationTok
                 }
                 fired = fired.saturating_add(1);
 
-                if let Some(budget) = count_budget {
-                    if fired >= budget {
-                        debug!(fired, budget, "Payment: streaming budget exhausted");
-                        break ActionOutcome::Completed;
-                    }
+                if let Some(budget) = count_budget
+                    && fired >= budget
+                {
+                    debug!(fired, budget, "Payment: streaming budget exhausted");
+                    break ActionOutcome::Completed;
                 }
             };
 
@@ -196,7 +195,7 @@ async fn fire_one(ctx: ActionContext, source: String, destination: String, amoun
         observer: source.clone(),
         source: source.clone(),
         destination: destination.clone(),
-        amount: amount,
+        amount,
         attempt_identifier: attempt_identifier.clone(),
     });
 
@@ -208,7 +207,7 @@ async fn fire_one(ctx: ActionContext, source: String, destination: String, amoun
                 observer: source.clone(),
                 source: source.clone(),
                 destination: destination.clone(),
-                amount: amount,
+                amount,
                 reason: format!("new_invoice: {e}"),
                 attempt_identifier: attempt_identifier.clone(),
             });
@@ -218,7 +217,7 @@ async fn fire_one(ctx: ActionContext, source: String, destination: String, amoun
     let _ = ctx.events_sender.send(NetworkEvent::InvoiceCreated {
         observer: destination.clone(),
         destination: destination.clone(),
-        amount: amount,
+        amount,
         attempt_identifier: attempt_identifier.clone(),
     });
 
@@ -228,7 +227,7 @@ async fn fire_one(ctx: ActionContext, source: String, destination: String, amoun
                 observer: source.clone(),
                 source: source.clone(),
                 destination: destination.clone(),
-                amount: amount,
+                amount,
                 attempt_identifier,
             });
         }
@@ -238,7 +237,7 @@ async fn fire_one(ctx: ActionContext, source: String, destination: String, amoun
                 observer: source.clone(),
                 source: source.clone(),
                 destination: destination.clone(),
-                amount: amount,
+                amount,
                 reason: format!("{e}"),
                 attempt_identifier,
             });

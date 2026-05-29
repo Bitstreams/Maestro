@@ -11,9 +11,9 @@
 //!  * [`htlc_tracker`] — in-flight HTLC cache for `forward_event` → `settle_event` pairing; drives `BalanceDelta`s
 //!  * [`resolver`]     — `chan_id` ↔ `channel_point` translation, populated from `/v1/channels`
 
-pub mod reconcile;
 pub(crate) mod htlc_tracker;
 pub mod mapper;
+pub mod reconcile;
 pub(crate) mod resolver;
 pub mod streaming;
 pub mod transport;

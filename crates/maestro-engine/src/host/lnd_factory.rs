@@ -242,10 +242,10 @@ bitcoind.zmqpubrawtx=tcp://127.0.0.1:{zmq_tx}
         }
         // Final teardown: remove the host volume too.
         let node_dir = self.work_root.join(alias);
-        if node_dir.exists() {
-            if let Err(e) = tokio::fs::remove_dir_all(&node_dir).await {
-                warn!(error = %e, alias, dir = %node_dir.display(), "LND volume cleanup failed");
-            }
+        if node_dir.exists()
+            && let Err(e) = tokio::fs::remove_dir_all(&node_dir).await
+        {
+            warn!(error = %e, alias, dir = %node_dir.display(), "LND volume cleanup failed");
         }
         Ok(())
     }
@@ -273,10 +273,10 @@ bitcoind.zmqpubrawtx=tcp://127.0.0.1:{zmq_tx}
 async fn wait_for_file(path: &Path, timeout: Duration) -> Result<(), LndFactoryError> {
     let start = std::time::Instant::now();
     loop {
-        if let Ok(bytes) = tokio::fs::read(path).await {
-            if !bytes.is_empty() {
-                return Ok(());
-            }
+        if let Ok(bytes) = tokio::fs::read(path).await
+            && !bytes.is_empty()
+        {
+            return Ok(());
         }
         if start.elapsed() > timeout {
             return Err(LndFactoryError::CredentialTimeout(timeout));

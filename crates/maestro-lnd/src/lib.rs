@@ -154,15 +154,13 @@ impl Lnd {
     /// only assigns the short channel identifier at funding-tx confirmation, so a freshly-opened channel may
     /// not be in our cache yet if `open_channel` raced an immediate RPC.
     async fn channel_point_for(&self, channel_identifier: &str) -> Result<String, BackendError> {
-        if let Some(cp) =
-            self.channel_index.lock().expect("channel_index poisoned").get(channel_identifier).cloned()
-        {
+        if let Some(cp) = self.channel_index.lock().expect("channel_index poisoned").get(channel_identifier).cloned() {
             return Ok(cp);
         }
         self.refresh_channel_index().await?;
-        self.channel_index.lock().expect("channel_index poisoned").get(channel_identifier).cloned().ok_or_else(
-            || LndError::BadArgument(format!("LND has no channel for channel_identifier {channel_identifier:?}")).into(),
-        )
+        self.channel_index.lock().expect("channel_index poisoned").get(channel_identifier).cloned().ok_or_else(|| {
+            LndError::BadArgument(format!("LND has no channel for channel_identifier {channel_identifier:?}")).into()
+        })
     }
 
     /// Query `/v1/channels` and (re)populate the `channel_identifier → channel_point` cache for every channel
@@ -253,13 +251,13 @@ impl NodeBackend for Lnd {
     }
 
     async fn open_channel(&self, peer: &str, capacity: u64, push: u64) -> Result<String, BackendError> {
-        if capacity % 1000 != 0 {
+        if !capacity.is_multiple_of(1000) {
             return Err(LndError::BadArgument(format!(
                 "channel capacity {capacity} msat is not divisible by 1000 (sat-granular at funding)"
             ))
             .into());
         }
-        if push % 1000 != 0 {
+        if !push.is_multiple_of(1000) {
             return Err(LndError::BadArgument(format!(
                 "push {push} is not divisible by 1000 (LND `push_sat` is sat-granular)"
             ))
@@ -299,10 +297,7 @@ impl NodeBackend for Lnd {
         let channel_point = format!("{transaction_identifier_hex}:{}", response.output_index.unwrap_or(0));
         let channel_identifier = bolt2::channel_identifier_from_channel_point(&channel_point)
             .map_err(|e| LndError::BadArgument(format!("derive channel identifier: {e}")))?;
-        self.channel_index
-            .lock()
-            .expect("channel_index poisoned")
-            .insert(channel_identifier.clone(), channel_point);
+        self.channel_index.lock().expect("channel_index poisoned").insert(channel_identifier.clone(), channel_point);
         Ok(channel_identifier)
     }
 
@@ -600,7 +595,7 @@ fn format_canonical_txid(str_form: Option<&str>, bytes_form_b64: Option<&str>) -
 
 fn base64_encode(data: &[u8]) -> String {
     const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
         let b0 = chunk[0];
         let b1 = chunk.get(1).copied().unwrap_or(0);

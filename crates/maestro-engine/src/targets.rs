@@ -2,7 +2,7 @@
 //!
 //! - `All` — every node/channel (closed channels included; filter via `Match`).
 //! - `Any` — one at random (deterministic first-lex if no RNG passed; engine
-//!  plugs in `SeedRegistry` randomness).
+//!   plugs in `SeedRegistry` randomness).
 //! - `Identifier(s)` — `[s]` if it exists, else empty. Caller decides if empty is fatal.
 //! - `Match(preds)` — all entities satisfying every predicate (AND).
 
@@ -37,11 +37,7 @@ enum Resolve<'a, P> {
     Match(&'a [P]),
 }
 
-fn resolve<T, P>(
-    target: Resolve<'_, P>,
-    items: &HashMap<String, T>,
-    matches: impl Fn(&P, &T) -> bool,
-) -> Vec<String> {
+fn resolve<T, P>(target: Resolve<'_, P>, items: &HashMap<String, T>, matches: impl Fn(&P, &T) -> bool) -> Vec<String> {
     match target {
         Resolve::Keyword(TargetKeyword::All) => sorted_keys(items),
         Resolve::Keyword(TargetKeyword::Any) => sorted_keys(items).into_iter().take(1).collect(),

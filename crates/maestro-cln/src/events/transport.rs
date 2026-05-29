@@ -264,10 +264,10 @@ fn unwrap_clnrest_envelope(name: &str, payload: serde_json::Value) -> (String, s
     let Some(object) = payload.as_object() else { return (name.to_string(), payload) };
     let Some((key, _)) = object.iter().next() else { return (name.to_string(), payload) };
     let key = key.clone();
-    if let serde_json::Value::Object(mut outer) = payload {
-        if let Some(inner) = outer.remove(&key) {
-            return (key, inner);
-        }
+    if let serde_json::Value::Object(mut outer) = payload
+        && let Some(inner) = outer.remove(&key)
+    {
+        return (key, inner);
     }
     (name.to_string(), serde_json::Value::Null)
 }

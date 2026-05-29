@@ -16,13 +16,13 @@ use tracing::{info, warn};
 
 use crate::actions::lifecycle::FactoryHandle;
 use crate::actions::{ActionContext, dispatch as dispatch_action};
-use maestro_backend::AliasMap;
 use crate::backends::BackendRegistry;
-use crate::writers::event_writer::EventWriter;
 use crate::scheduler::{ActionHandler, Schedule};
 use crate::startup::{StartupError, bring_up};
 use crate::state::{EngineState, ReconcileRequest, StateConfig};
 use crate::teardown::tear_down;
+use crate::writers::event_writer::EventWriter;
+use maestro_backend::AliasMap;
 
 /// What the experiment YAML can't carry: paths, runtime caps, factory hooks.
 pub struct EngineConfig {
@@ -120,10 +120,10 @@ impl Engine {
             let ts = chrono::Utc::now().format("%Y-%m-%dT%H-%M-%SZ").to_string();
             self.experiment.output.root.join(&self.experiment.name).join(ts).join("events.jsonl")
         });
-        if let Some(parent) = path.parent() {
-            if let Err(e) = std::fs::create_dir_all(parent) {
-                warn!(error = %e, ?parent, "could not create output dir; writer will fail");
-            }
+        if let Some(parent) = path.parent()
+            && let Err(e) = std::fs::create_dir_all(parent)
+        {
+            warn!(error = %e, ?parent, "could not create output dir; writer will fail");
         }
         path
     }
@@ -159,10 +159,7 @@ impl Engine {
             events_sender.clone(),
             move |alias| (peer_address_fn)(alias),
             self.config.confirmation_blocks,
-            crate::startup::FundingParams {
-                multiplier: self.config.fund_multiplier,
-                floor: self.config.fund_floor,
-            },
+            crate::startup::FundingParams { multiplier: self.config.fund_multiplier, floor: self.config.fund_floor },
         )
         .await
         {
@@ -261,9 +258,7 @@ impl Engine {
 /// SnapshotWriter writes `<run-dir>/<task>.json`. Anchor `t0` to "now" so file timestamps align with `events.jsonl`,
 /// which is opened at the same moment. `None` when no run-dir is available or initialization fails — the `snapshot`
 /// action then just skips writing.
-fn open_snapshot_writer(
-    events_path: &std::path::Path,
-) -> Option<Arc<crate::writers::snapshot_writer::SnapshotWriter>> {
+fn open_snapshot_writer(events_path: &std::path::Path) -> Option<Arc<crate::writers::snapshot_writer::SnapshotWriter>> {
     let run_dir = events_path.parent()?;
     match crate::writers::snapshot_writer::SnapshotWriter::new(run_dir, std::time::Instant::now()) {
         Ok(w) => Some(Arc::new(w)),
@@ -320,10 +315,10 @@ fn spawn_reconcile_consumer(
                 ReconcileRequest::LaggedBroadcast => {
                     info!("engine: reconciling all backends after broadcast lag");
                     for alias in backends.aliases() {
-                        if let Some(b) = backends.get(&alias) {
-                            if let Err(e) = b.reconcile().await {
-                                warn!(error = %e, %alias, "reconcile failed");
-                            }
+                        if let Some(b) = backends.get(&alias)
+                            && let Err(e) = b.reconcile().await
+                        {
+                            warn!(error = %e, %alias, "reconcile failed");
                         }
                     }
                 }

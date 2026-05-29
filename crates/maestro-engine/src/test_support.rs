@@ -18,17 +18,15 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use futures::stream::BoxStream;
-use maestro_backend::{
-    BackendError, BlockHash, ChannelBeliefs, NodeBackend, SettlementBackend, TransactionIdentifier,
-};
+use maestro_backend::{BackendError, BlockHash, ChannelBeliefs, NodeBackend, SettlementBackend, TransactionIdentifier};
 use maestro_experiment::SeedRegistry;
 use maestro_types::{Close, Implementation, Network, NetworkEvent, StopMode};
 
 use crate::actions::ActionContext;
 use crate::actions::lifecycle::NodeFactory;
-use maestro_backend::AliasMap;
 use crate::backends::{BackendRegistry, DynBackend};
 use crate::state::{EngineState, StateConfig};
+use maestro_backend::AliasMap;
 
 // ---------- MockBackend ----------------------------------------------------
 
@@ -234,10 +232,10 @@ impl SettlementBackend for MockSettlement {
     async fn mine_block(&self, _: Option<&str>) -> Result<BlockHash, BackendError> {
         let mut c = self.mine_count.lock().unwrap();
         *c += 1;
-        if let Some(threshold) = *self.fail_after.lock().unwrap() {
-            if *c > threshold {
-                return Err(BackendError::Remote("forced fault".into()));
-            }
+        if let Some(threshold) = *self.fail_after.lock().unwrap()
+            && *c > threshold
+        {
+            return Err(BackendError::Remote("forced fault".into()));
         }
         Ok(BlockHash(format!("block-{c}")))
     }
@@ -308,10 +306,10 @@ impl NodeFactory for MockFactory {
         {
             let mut total = self.total_provision_attempts.lock().unwrap();
             let fail_after = *self.fail_provision_after.lock().unwrap();
-            if let Some(n) = fail_after {
-                if *total >= n {
-                    return Err("MockFactory: configured failure".into());
-                }
+            if let Some(n) = fail_after
+                && *total >= n
+            {
+                return Err("MockFactory: configured failure".into());
             }
             *total += 1;
         }
@@ -363,8 +361,9 @@ pub fn build_test_ctx(network: maestro_types::Network, factory: Option<Arc<MockF
     let settlement = Arc::new(MockSettlement::new());
     let factory = factory.unwrap_or_else(|| Arc::new(MockFactory::new()));
     let run_dir = tempfile::tempdir().expect("tempdir");
-    let snapshot_writer =
-        Arc::new(crate::writers::snapshot_writer::SnapshotWriter::new(run_dir.path(), std::time::Instant::now()).expect("snap"));
+    let snapshot_writer = Arc::new(
+        crate::writers::snapshot_writer::SnapshotWriter::new(run_dir.path(), std::time::Instant::now()).expect("snap"),
+    );
 
     let ctx = ActionContext {
         state: driver.state.clone(),
@@ -402,10 +401,8 @@ pub async fn add_test_node_with_impl(
 
     let net_arc = ctx.state.network_arc();
     let mut net = net_arc.write().await;
-    net.nodes.insert(
-        alias.into(),
-        Node { identifier: alias.into(), implementation, online: true, metadata: HMap::new() },
-    );
+    net.nodes
+        .insert(alias.into(), Node { identifier: alias.into(), implementation, online: true, metadata: HMap::new() });
     drop(net);
 
     let backend = Arc::new(MockBackend::new(public_key));

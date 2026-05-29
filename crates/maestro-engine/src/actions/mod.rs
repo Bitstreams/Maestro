@@ -13,10 +13,10 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 use crate::actions::lifecycle::FactoryHandle;
-use maestro_backend::AliasMap;
 use crate::backends::BackendRegistry;
 use crate::scheduler::ActionOutcome;
 use crate::state::EngineState;
+use maestro_backend::AliasMap;
 
 pub mod channel;
 pub mod lifecycle;

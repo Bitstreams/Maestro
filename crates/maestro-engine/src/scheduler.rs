@@ -32,11 +32,8 @@ pub enum ActionOutcome {
     Cancelled,
 }
 
-pub type ActionHandler = Arc<
-    dyn Fn(String, Action, CancellationToken) -> Pin<Box<dyn Future<Output = ActionOutcome> + Send>>
-        + Send
-        + Sync,
->;
+pub type ActionHandler =
+    Arc<dyn Fn(String, Action, CancellationToken) -> Pin<Box<dyn Future<Output = ActionOutcome> + Send>> + Send + Sync>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ScheduleError {
@@ -69,15 +66,15 @@ impl Schedule {
         }
 
         for t in &tasks {
-            if let Start::After(ref name) = t.start {
-                if !seen.contains(name) {
-                    return Err(ScheduleError::UnknownReference { task: t.name.clone(), referenced: name.clone() });
-                }
+            if let Start::After(ref name) = t.start
+                && !seen.contains(name)
+            {
+                return Err(ScheduleError::UnknownReference { task: t.name.clone(), referenced: name.clone() });
             }
-            if let Stop::With(ref name) = t.stop {
-                if !seen.contains(name) {
-                    return Err(ScheduleError::UnknownReference { task: t.name.clone(), referenced: name.clone() });
-                }
+            if let Stop::With(ref name) = t.stop
+                && !seen.contains(name)
+            {
+                return Err(ScheduleError::UnknownReference { task: t.name.clone(), referenced: name.clone() });
             }
         }
 
@@ -678,7 +675,10 @@ name: {name}
 
         assert_eq!(finishes.len(), 3);
         // Linear chain: ~90 ms minimum (3 × 30 ms). Allow generous upper bound for scheduler jitter.
-        assert!(elapsed >= Duration::from_millis(80), "chain finished too fast — `after` may not be enforced: {elapsed:?}");
+        assert!(
+            elapsed >= Duration::from_millis(80),
+            "chain finished too fast — `after` may not be enforced: {elapsed:?}"
+        );
         assert!(elapsed < Duration::from_secs(3), "chain too slow: {elapsed:?}");
     }
 
@@ -724,9 +724,8 @@ name: {name}
 
         let start = Instant::now();
         let h = schedule.run(handler, None);
-        let finishes = tokio::time::timeout(Duration::from_secs(3), h.join())
-            .await
-            .expect("Stop::With past-source hung");
+        let finishes =
+            tokio::time::timeout(Duration::from_secs(3), h.join()).await.expect("Stop::With past-source hung");
         let elapsed = start.elapsed();
 
         assert_eq!(finishes.len(), 2);
@@ -769,8 +768,7 @@ name: {name}
     /// shutdown.
     #[tokio::test]
     async fn master_cancel_during_start_at_delay_releases_task() {
-        let tasks =
-            vec![payment_task("a", Start::At(Duration::from_secs(10)), Stop::After(Duration::from_secs(20)))];
+        let tasks = vec![payment_task("a", Start::At(Duration::from_secs(10)), Stop::After(Duration::from_secs(20)))];
         let schedule = Schedule::compile(tasks).unwrap();
         let handler = cancellable_handler(Arc::new(AtomicUsize::new(0)));
 

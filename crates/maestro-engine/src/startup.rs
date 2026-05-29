@@ -5,9 +5,9 @@
 //! target-resolution. Workaround is `Start::At` on the follow-on. Not structurally solved in v1.
 
 use crate::actions::lifecycle::FactoryHandle;
-use maestro_backend::AliasMap;
 use crate::backends::BackendRegistry;
 use futures::stream::{self, StreamExt};
+use maestro_backend::AliasMap;
 use maestro_backend::SettlementBackend;
 use maestro_types::{Network, NetworkEvent};
 use std::sync::Arc;
@@ -232,10 +232,10 @@ where
             .iter()
             .find(|(_, c)| c.source == ch.destination && c.destination == ch.source)
             .map(|(a, _)| a.clone());
-        if let Some(reverse_alias) = &reverse_alias {
-            if let Err(e) = aliases.bind_channel(reverse_alias, &daemon_identifier) {
-                warn!(error = %e, channel = reverse_alias, "reverse channel alias binding rejected");
-            }
+        if let Some(reverse_alias) = &reverse_alias
+            && let Err(e) = aliases.bind_channel(reverse_alias, &daemon_identifier)
+        {
+            warn!(error = %e, channel = reverse_alias, "reverse channel alias binding rejected");
         }
 
         // One synthetic `ChannelOpened` per direction so the in-memory `Network` carries both records. Daemon's own

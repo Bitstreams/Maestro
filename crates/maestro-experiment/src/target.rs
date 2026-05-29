@@ -14,9 +14,7 @@
 //! (it expands to `at_least <lo>` AND `at_most <hi>` at parse time, so it composes with other predicates
 //! in the same match without needing a duplicate-key escape hatch).
 
-use crate::predicate::{
-    ChannelPredicate, NodePredicate, parse_channel_predicate_group, parse_node_predicate_group,
-};
+use crate::predicate::{ChannelPredicate, NodePredicate, parse_channel_predicate_group, parse_node_predicate_group};
 use maestro_types::validate_shape;
 use serde::de::{Error as DeError, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -55,9 +53,15 @@ trait TargetLike: Sized {
 
 impl TargetLike for NodeTarget {
     type Predicate = NodePredicate;
-    fn from_keyword(k: TargetKeyword) -> Self { NodeTarget::Keyword(k) }
-    fn from_identifier(s: String) -> Self { NodeTarget::Identifier(s) }
-    fn from_match(p: Vec<NodePredicate>) -> Self { NodeTarget::Match(p) }
+    fn from_keyword(k: TargetKeyword) -> Self {
+        NodeTarget::Keyword(k)
+    }
+    fn from_identifier(s: String) -> Self {
+        NodeTarget::Identifier(s)
+    }
+    fn from_match(p: Vec<NodePredicate>) -> Self {
+        NodeTarget::Match(p)
+    }
     fn parse_group(attr: &str, raw: &str) -> Result<Vec<NodePredicate>, String> {
         parse_node_predicate_group(attr, raw)
     }
@@ -65,9 +69,15 @@ impl TargetLike for NodeTarget {
 
 impl TargetLike for ChannelTarget {
     type Predicate = ChannelPredicate;
-    fn from_keyword(k: TargetKeyword) -> Self { ChannelTarget::Keyword(k) }
-    fn from_identifier(s: String) -> Self { ChannelTarget::Identifier(s) }
-    fn from_match(p: Vec<ChannelPredicate>) -> Self { ChannelTarget::Match(p) }
+    fn from_keyword(k: TargetKeyword) -> Self {
+        ChannelTarget::Keyword(k)
+    }
+    fn from_identifier(s: String) -> Self {
+        ChannelTarget::Identifier(s)
+    }
+    fn from_match(p: Vec<ChannelPredicate>) -> Self {
+        ChannelTarget::Match(p)
+    }
     fn parse_group(attr: &str, raw: &str) -> Result<Vec<ChannelPredicate>, String> {
         parse_channel_predicate_group(attr, raw)
     }

@@ -232,7 +232,7 @@ impl NodeBackend for Cln {
 
     async fn open_channel(&self, peer: &str, capacity: u64, push: u64) -> Result<String, BackendError> {
         // Channels are sat-granular at funding; reject non-multiples of 1000 msat rather than silently round.
-        if capacity % 1000 != 0 {
+        if !capacity.is_multiple_of(1000) {
             return Err(ClnError::BadArgument(format!(
                 "channel capacity {capacity} msat is not divisible by 1000 (sat-granular at funding)"
             ))

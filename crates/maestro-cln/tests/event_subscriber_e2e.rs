@@ -66,6 +66,8 @@ async fn start_fake(config: FakeConfig) -> u16 {
 
 async fn handle_ws(stream: tokio::net::TcpStream, config: Arc<FakeConfig>) {
     let expected = config.expected_rune;
+    // `ErrorResponse` is dictated by the tungstenite callback trait; we don't get to box it.
+    #[allow(clippy::result_large_err)]
     let callback = move |request: &Request, response: Response| -> Result<Response, ErrorResponse> {
         let rune = request.headers().get("Rune").and_then(|v| v.to_str().ok()).unwrap_or("");
         if rune != expected {

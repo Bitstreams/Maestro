@@ -120,6 +120,8 @@ pub trait NodeBackend: Send + Sync {
 
     /// `Some` fields update atomically in one RPC; `None` leaves the field untouched. Caller must skip the call when
     /// every field is `None`.
+    // Signature mirrors BOLT 7 `channel_update`: base fee, ppm fee, htlc min/max, cltv delta, enabled.
+    #[allow(clippy::too_many_arguments)]
     async fn update_policy(
         &self,
         channel: &str,

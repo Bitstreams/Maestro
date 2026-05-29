@@ -2,8 +2,9 @@ use serde::Serialize;
 use std::time::Duration;
 
 /// Default `Immediately`; bare YAML keyword `immediately` is the explicit form.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Default)]
 pub enum Start {
+    #[default]
     Immediately,
     /// Absolute experiment time.
     At(Duration),
@@ -11,26 +12,15 @@ pub enum Start {
     After(String),
 }
 
-impl Default for Start {
-    fn default() -> Self {
-        Start::Immediately
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Default)]
 pub enum Stop {
+    #[default]
     OnCompletion,
     /// Whichever fires first: action completes OR duration elapses. This is a max-runtime cap, not a minimum — for a
     /// delay before a downstream task runs, use `Start::At` on that task instead.
     After(Duration),
     /// When the named task ends.
     With(String),
-}
-
-impl Default for Stop {
-    fn default() -> Self {
-        Stop::OnCompletion
-    }
 }
 
 // Accepts both bare keyword (`immediately`) and a sub-map (`at: 60s` or `after: warmup`).

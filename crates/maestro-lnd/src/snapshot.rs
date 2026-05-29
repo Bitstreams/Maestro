@@ -84,11 +84,8 @@ pub(crate) async fn compose(
         }
     };
 
-    let history_by_pair: HashMap<(String, String), PairHistory> = mc
-        .pairs
-        .into_iter()
-        .map(|p| ((p.node_from.clone(), p.node_to.clone()), parse_history(&p.history)))
-        .collect();
+    let history_by_pair: HashMap<(String, String), PairHistory> =
+        mc.pairs.into_iter().map(|p| ((p.node_from.clone(), p.node_to.clone()), parse_history(&p.history))).collect();
 
     let by_endpoints: HashMap<(String, String), (String, u64)> = network
         .channels
@@ -113,8 +110,7 @@ pub(crate) async fn compose(
             let Some(destination_alias) = aliases.alias_of(to_pk) else {
                 continue;
             };
-            let Some((channel_identifier, _cap)) = by_endpoints.get(&(source_alias, destination_alias)).cloned()
-            else {
+            let Some((channel_identifier, _cap)) = by_endpoints.get(&(source_alias, destination_alias)).cloned() else {
                 continue;
             };
             let history = history_by_pair.get(&(from_pk.clone(), to_pk.clone())).copied().unwrap_or_default();
@@ -151,10 +147,10 @@ fn parse_u64(s: &Option<String>) -> Option<u64> {
 fn parse_bimodal_params(value: &Value) -> Option<BimodalParams> {
     let config = value.get("config")?;
     let estimator = config.get("estimator").and_then(Value::as_str);
-    if let Some(e) = estimator {
-        if !e.eq_ignore_ascii_case("bimodal") {
-            warn!(estimator = e, "snapshot: LND estimator is not bimodal; bimodal port may not match daemon behavior");
-        }
+    if let Some(e) = estimator
+        && !e.eq_ignore_ascii_case("bimodal")
+    {
+        warn!(estimator = e, "snapshot: LND estimator is not bimodal; bimodal port may not match daemon behavior");
     }
     let bimodal = config.get("bimodal")?;
     let scale_msat = bimodal

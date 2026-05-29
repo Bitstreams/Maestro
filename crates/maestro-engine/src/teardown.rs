@@ -26,8 +26,8 @@ pub async fn tear_down(factory: FactoryHandle, backends: BackendRegistry) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::MockFactory;
     use crate::backends::DynBackend;
+    use crate::test_support::MockFactory;
     use std::sync::Arc;
 
     fn dummy_backend(public_key: &str) -> DynBackend {

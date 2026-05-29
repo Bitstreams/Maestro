@@ -20,10 +20,10 @@ pub mod writers;
 pub(crate) mod test_support;
 
 pub use actions::{ActionContext, dispatch as dispatch_action};
-pub use maestro_backend::{AliasError, AliasMap};
 pub use backends::{BackendRegistry, DynBackend};
 pub use engine::{Engine, EngineConfig, EngineError, RunSummary, resolve_topology_path};
 pub use funding::FundingParams;
+pub use maestro_backend::{AliasError, AliasMap};
 pub use scheduler::{ActionHandler, ActionOutcome, Schedule, ScheduleError, ScheduleHandle, TaskFinish};
 pub use state::{EngineState, ReconcileRequest, StateConfig, StateDriver};
 pub use targets::{resolve_channels, resolve_nodes};
