@@ -50,7 +50,17 @@ Block style throughout. Flow-style mappings (`{ key: value }`) appear in no exam
 
 ### 2.6 Determinism
 
-All randomness derives from a single `seed: u64` in the experiment file through `SeedRegistry` (§5.7). A complete run is reproducible given the same seed, experiment, topology, and code revision. Wall-clock dependencies (Poisson inter-arrivals) are scheduled in experiment time, not real time, where the action handler controls dispatch.
+All randomness derives from a single `seed: u64` in the experiment file through `SeedRegistry` (§5.7). A complete run is reproducible given the same seed, experiment, topology, and code revision (§2.7). Wall-clock dependencies (Poisson inter-arrivals) are scheduled in experiment time, not real time, where the action handler controls dispatch.
+
+### 2.7 Versioning & build provenance
+
+The version identifies the exact build, so any run traces back to its source revision (§2.6). It is *derived*, never hand-edited.
+
+**Derivation.** `build.rs` folds the Conventional-Commit history into a semver, oldest→newest: `feat` bumps minor, `fix` bumps patch, and a breaking change (`!` after the type, or a `BREAKING CHANGE:` / `BREAKING-CHANGE:` footer) bumps major and resets the lower fields. Other types (`docs`, `chore`, `refactor`, `perf`, `style`, `ci`, …) don't move the number. This is the Conventional Commits spec's defined mapping; presets that additionally bump `perf` (e.g. semantic-release's Angular) are not followed. The workspace `Cargo.toml` version is only a fallback for builds outside a git checkout.
+
+**Stamp.** The short commit is appended — `-dirty` when the tracked tree differs from `HEAD` — giving e.g. `0.8.0 (a1b2c3d)`. It is reported by `maestro --version` and logged at run start (`maestro starting`), so every `maestro.log` records the build that produced it. `build.rs` runs at build time on the builder; only the resulting string ships in the binary, not the script.
+
+**CI / deploy.** Because the derivation walks the full log, CI checks out complete history (`fetch-depth: 0`); a shallow clone emits a build warning and would otherwise undercount. On a successful deploy, CI reads the semver back out of the built binary and tags the released commit `v<semver>` (lightweight), skipping when that tag already exists (version unchanged since the last deploy). Tags are markers only — the derivation ignores them.
 
 ---
 

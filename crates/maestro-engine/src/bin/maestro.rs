@@ -20,9 +20,13 @@ use maestro_engine::host::net::{CONTAINER_NAME_PREFIX, HostConfig};
 use maestro_engine::host::router::FactoryRouter;
 use maestro_engine::{Engine, EngineConfig, StateConfig, resolve_topology_path};
 use maestro_experiment::deserialize_duration;
+use tracing::info;
+
+/// Version derived from the commit history + git commit, stamped by build.rs, e.g. `0.8.0 (a1b2c3d-dirty)`.
+const VERSION: &str = env!("MAESTRO_VERSION");
 
 #[derive(Parser, Debug)]
-#[command(name = "maestro", version, about = "Maestro — payment-channel-network experiment orchestrator")]
+#[command(name = "maestro", version = VERSION, about = "Maestro — payment-channel-network experiment orchestrator")]
 struct Cli {
     /// Path to the experiment YAML file.
     #[arg(short, long)]
@@ -182,6 +186,7 @@ async fn run(cli: Cli) -> ExitCode {
         }
     };
     let run_dir = init_run_logging(&experiment, cli.output_root.as_ref());
+    info!(version = VERSION, "maestro starting");
     println!("run dir: {}", run_dir.display());
 
     // 1. Connect to Docker.

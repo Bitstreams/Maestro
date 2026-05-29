@@ -31,6 +31,8 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -54,11 +56,15 @@ jobs:
       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-22.04
+    permissions:
+      contents: write
     concurrency:
       group: deploy-main
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -98,3 +104,15 @@ jobs:
           /usr/local/bin/maestro --help >/dev/null
           echo "Deployed: $(/usr/local/bin/maestro --version 2>/dev/null || echo 'maestro (no --version)')"
           REMOTE
+
+      - name: Tag the deployed commit with the semver
+        run: |
+          set -euo pipefail
+          ver=$(./target/release/maestro --version | awk '{print $2}')
+          if git rev-parse "v$ver" >/dev/null 2>&1; then
+            echo "tag v$ver already exists — version unchanged, skipping"
+          else
+            git tag "v$ver"
+            git push origin "v$ver"
+            echo "tagged v$ver"
+          fi
