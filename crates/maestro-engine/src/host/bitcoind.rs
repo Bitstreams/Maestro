@@ -35,9 +35,7 @@ impl BitcoindContainer {
     pub async fn shutdown(&self) {
         let container = self.container.lock().await.take();
         if let Some(c) = container {
-            if let Err(e) = c.stop(Some(Duration::from_secs(10))).await {
-                warn!(error = %e, "bitcoind container stop failed");
-            }
+            // Force-remove, no graceful stop (see SPEC §10.2).
             if let Err(e) = c.remove().await {
                 warn!(error = %e, "bitcoind container remove failed");
             }

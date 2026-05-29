@@ -872,7 +872,7 @@ The engine executes phases in order:
 5. **`BringUpComplete`** event emitted.
 6. **Schedule.** Compile the task graph (§10.4). Run tasks concurrently, racing against the `--max-duration` timer.
 7. **`ExperimentStopped`** event emitted with reason `completed` or `max_duration`.
-8. **Tear-down.** For every registered node alias, `factory.decommission(alias)`.
+8. **Tear-down.** Decommission every registered node alias concurrently (capped, to not saturate the Docker API socket at scale). `decommission` force-removes the container (SIGKILL + `rm`) with **no graceful stop** and destroys the volume — the daemon's state is discarded, so a stop's grace period (≈10 s/container) would only dominate teardown for no benefit. The `StopNode` action's `graceful_stop` path is separate and *does* stop cleanly.
 9. **Drain.** Drop all event senders; await the writer task to flush; return a `RunSummary`.
 
 **File descriptors.** Bring-up holds ~3 fds per node (event stream, client, transient Docker `exec`), so a 1000+ node run needs tens of thousands. Initialization raises the `RLIMIT_NOFILE` soft limit to the hard cap, and lifts the hard cap to 1,048,576 when privileged (root / `CAP_SYS_RESOURCE`). Running unprivileged under a low hard cap stalls bring-up once the cap is hit — a readiness probe times out — so raise it first: `ulimit -Hn`, systemd `LimitNOFILE=`, or `docker run --ulimit nofile=`.

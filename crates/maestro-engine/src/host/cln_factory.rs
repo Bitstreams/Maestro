@@ -217,9 +217,7 @@ log-level=info
     async fn decommission(&self, alias: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let mut g = self.containers.lock().await;
         if let Some(handle) = g.remove(alias) {
-            if let Err(e) = handle.container.stop(Some(Duration::from_secs(10))).await {
-                warn!(error = %e, alias, "CLN stop failed");
-            }
+            // Force-remove, no graceful stop (see SPEC §10.2).
             if let Err(e) = handle.container.remove().await {
                 warn!(error = %e, alias, "CLN remove failed");
             }

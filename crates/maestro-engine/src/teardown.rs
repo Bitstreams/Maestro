@@ -5,22 +5,28 @@
 
 use crate::actions::lifecycle::FactoryHandle;
 use crate::backends::BackendRegistry;
+use futures::stream::StreamExt;
 use tracing::{debug, info, warn};
+
+/// Concurrent decommissions during teardown; capped so the Docker API socket doesn't saturate. See SPEC §10.2.
+const TEARDOWN_PARALLELISM: usize = 32;
 
 pub async fn tear_down(factory: FactoryHandle, backends: BackendRegistry) {
     let aliases = backends.aliases();
     info!(count = aliases.len(), "tearing down nodes");
-    for alias in aliases {
-        backends.remove(&alias);
-        match factory.decommission(&alias).await {
-            Err(e) => {
-                warn!(error = %e, %alias, "teardown: decommission failed");
+    futures::stream::iter(aliases)
+        .for_each_concurrent(TEARDOWN_PARALLELISM, |alias| {
+            let factory = factory.clone();
+            let backends = backends.clone();
+            async move {
+                backends.remove(&alias);
+                match factory.decommission(&alias).await {
+                    Err(e) => warn!(error = %e, %alias, "teardown: decommission failed"),
+                    _ => debug!(%alias, "decommissioned"),
+                }
             }
-            _ => {
-                debug!(%alias, "decommissioned");
-            }
-        }
-    }
+        })
+        .await;
 }
 
 #[cfg(test)]
