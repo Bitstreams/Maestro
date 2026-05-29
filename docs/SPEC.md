@@ -695,8 +695,8 @@ struct Snapshot { target: NodeTarget }
 2. For each registered backend, overlay `backend.local_channel_balances()` onto the clone (authoritative balances at capture time). `balance > capacity` is clamped to `capacity` with a warning.
 3. For each observer alias, `backend.snapshot(&network, &aliases)` → `ChannelBeliefs`.
 4. Compute Brier scores per `(observer, edge)` (§13).
-5. Write `topology.json`, `beliefs.json`, `brier.json` into `<run_dir>/<task>/`.
-6. Emit `GraphSnapshot { task, path }`.
+5. Bundle `topology.json`, `beliefs.json`, `brier.json` (at the tarball's top level) into a gzipped tarball at `<output-dir>/<task>.tar.gz`.
+6. Emit `GraphSnapshot { task, path }` where `path` is the archive filename.
 
 The three files share a `task` and `timestamp` header (seconds since experiment start).
 
@@ -986,17 +986,17 @@ There is one `events.jsonl` per run. No per-kind split. No alternative output fo
 
 Records are produced by a single writer task fed by an mpsc channel from the writer pump. The writer flushes on shutdown after all senders are dropped.
 
-### 12.2 Snapshot artifacts
+### 12.2 Snapshot archive
 
-For each `Snapshot` action, three files in `<run_dir>/<task>/`:
+For each `Snapshot` action, one gzipped tarball at `<output-dir>/<task>.tar.gz` containing three JSON files at the top level:
 
-| File | Content |
+| Entry | Content |
 |---|---|
 | `topology.json` | `{ task, timestamp, topology: Network }` — ground truth with overlaid authoritative balances |
 | `beliefs.json` | `{ task, timestamp, beliefs: { <observer>: ChannelBeliefs } }` |
 | `brier.json` | `{ task, timestamp, brier: { <observer>: { <channel>: { brier, distance, kind } } } }` |
 
-All three share the same `task` and `timestamp` header. `events.jsonl` carries a `graph_snapshot { task, path }` record pointing at the directory so the timeline aligns.
+All three share the same `task` and `timestamp` header. `events.jsonl` carries a `graph_snapshot { task, path }` record where `path` is `<task>.tar.gz` (relative to the output directory) so the timeline aligns. Consumption guide in [ANALYSIS.md §3](ANALYSIS.md#3-snapshot-archive).
 
 ### 12.3 `maestro.log`
 

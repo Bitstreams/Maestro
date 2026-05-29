@@ -338,6 +338,41 @@ impl NodeFactory for MockFactory {
     }
 }
 
+// ---------- snapshot archive helpers --------------------------------------
+
+/// Read one entry from a snapshot `.tar.gz` archive into memory. Used by writer
+/// tests to verify the bundled JSON output without untaring to a temp directory.
+/// `entry_suffix` matches against `path.ends_with(...)` so callers can pass just
+/// the filename (e.g. `"beliefs.json"`).
+pub fn read_snapshot_archive_entry(archive_path: &std::path::Path, entry_suffix: &str) -> Vec<u8> {
+    let file = std::fs::File::open(archive_path).expect("snapshot archive must exist");
+    let decoder = flate2::read::GzDecoder::new(file);
+    let mut archive = tar::Archive::new(decoder);
+    for entry in archive.entries().expect("tar entries readable") {
+        let mut entry = entry.expect("tar entry readable");
+        let path = entry.path().expect("path utf8").to_string_lossy().into_owned();
+        if path.ends_with(entry_suffix) {
+            let mut buf = Vec::new();
+            std::io::copy(&mut entry, &mut buf).expect("read entry body");
+            return buf;
+        }
+    }
+    panic!("entry {entry_suffix:?} not found in archive {archive_path:?}");
+}
+
+/// Return the names of every entry inside a snapshot tarball — used to assert
+/// the tarball contains exactly the three expected files.
+pub fn list_snapshot_archive_entries(archive_path: &std::path::Path) -> Vec<String> {
+    let file = std::fs::File::open(archive_path).expect("snapshot archive must exist");
+    let decoder = flate2::read::GzDecoder::new(file);
+    let mut archive = tar::Archive::new(decoder);
+    archive
+        .entries()
+        .expect("tar entries readable")
+        .map(|e| e.expect("entry").path().expect("path utf8").to_string_lossy().into_owned())
+        .collect()
+}
+
 // ---------- ActionContext builder -----------------------------------------
 
 /// Test fixture: pre-populated context + handles for inspection. `state_driver` and `factory` are kept on the struct so

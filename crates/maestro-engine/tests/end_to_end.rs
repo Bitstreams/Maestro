@@ -343,7 +343,7 @@ async fn end_to_end_load_invalid_experiment_returns_error() {
 
 // ---------- additional engine integration coverage ----------
 
-/// Two snapshot actions in one run must each produce their own `<task>/` directory plus one `GraphSnapshot`
+/// Two snapshot actions in one run must each produce their own `<task>.tar.gz` archive plus one `GraphSnapshot`
 /// event each. Pins the contract that snapshot is per-task, not per-experiment.
 #[tokio::test]
 async fn end_to_end_two_snapshots_produce_two_files() {
@@ -390,11 +390,8 @@ run:
 
     let run_dir = summary.events_jsonl.parent().unwrap();
     for task in ["first_snap", "second_snap"] {
-        let task_dir = run_dir.join(task);
-        assert!(task_dir.is_dir(), "{task} snapshot directory");
-        for name in ["topology.json", "beliefs.json", "brier.json"] {
-            assert!(task_dir.join(name).exists(), "{task}/{name} must exist");
-        }
+        let archive = run_dir.join(format!("{task}.tar.gz"));
+        assert!(archive.is_file(), "{task} snapshot archive must exist at {archive:?}");
     }
 
     // events.jsonl must have two `graph_snapshot` records (one pointer per snapshot action firing).

@@ -1,6 +1,5 @@
-//! `Snapshot` action: capture three views of the network at a single instant — `topology.json`, `beliefs.json`,
-//! `brier.json` — into `<run-dir>/<task>/` and emit a lightweight `GraphSnapshot { task, path }` pointer into
-//! `events.jsonl`.
+//! `Snapshot` action: capture three views of the network at a single instant into `<output-dir>/<task>.tar.gz`
+//! (SPEC §7.11, §12.2; ANALYSIS §3) and emit a lightweight `GraphSnapshot { task, path }` pointer into `events.jsonl`.
 //!
 //! Per-(observer, edge) Brier scores and hop distances are computed here against the ground-truth `Network` so
 //! consumers don't redo the belief-vs-balance join. The four cases (observer knows edge × edge is real) live in
@@ -215,10 +214,11 @@ fn distance_to_edge(ground_truth: Option<&Channel>, distances: &HashMap<&str, u3
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{add_test_channel, add_test_node, build_test_ctx};
+    use crate::test_support::{add_test_channel, add_test_node, build_test_ctx, read_snapshot_archive_entry};
     use maestro_backend::{ChannelBeliefs, ProbabilitySample};
     use maestro_experiment::{NodeTarget, TargetKeyword};
     use maestro_types::Network;
+    use std::path::Path;
     use tokio_util::sync::CancellationToken;
 
     fn dummy_beliefs(channel_identifiers: &[&str]) -> ChannelBeliefs {
@@ -227,6 +227,14 @@ mod tests {
             m.insert((*channel_identifier).into(), vec![ProbabilitySample { amount: 1, probability: 1.0 }]);
         }
         m
+    }
+
+    /// Read one JSON entry from the snapshot tarball at `<run_dir>/<task>.tar.gz` as a UTF-8 string —
+    /// the per-file moral equivalent of the old `std::fs::read_to_string(<task>/<name>)`.
+    fn read_archive_entry(run_dir: &Path, task: &str, name: &str) -> String {
+        let archive = run_dir.join(format!("{task}.tar.gz"));
+        let bytes = read_snapshot_archive_entry(&archive, name);
+        String::from_utf8(bytes).expect("snapshot entry is UTF-8 JSON")
     }
 
     #[tokio::test]
@@ -254,7 +262,7 @@ mod tests {
         }
         assert_eq!(pointers.len(), 1, "exactly one pointer event per snapshot action firing");
         let (task, path) = &pointers[0];
-        assert_eq!(path, task, "pointer path is the per-task directory name (no extension)");
+        assert_eq!(path, &format!("{task}.tar.gz"), "pointer path is the per-task archive filename");
     }
 
     #[tokio::test]
@@ -268,10 +276,9 @@ mod tests {
         handle(tc.ctx.clone(), Snapshot { target: NodeTarget::Keyword(TargetKeyword::All) }, CancellationToken::new())
             .await;
 
-        // test_support builds an ActionContext with `task_path = "test"`, so the files live under `test/`.
-        let path = tc.run_dir.path().join("test").join("beliefs.json");
-        assert!(path.exists(), "beliefs file written at {path:?}");
-        let raw = std::fs::read_to_string(&path).unwrap();
+        // test_support builds an ActionContext with `task_path = "test"`, so the archive is `test.tar.gz`.
+        assert!(tc.run_dir.path().join("test.tar.gz").exists(), "snapshot tarball must be written");
+        let raw = read_archive_entry(tc.run_dir.path(), "test", "beliefs.json");
         let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
         let alice_map = parsed["beliefs"]["alice"].as_object().unwrap();
         assert_eq!(alice_map.len(), 2);
@@ -338,12 +345,12 @@ mod tests {
         handle(tc.ctx.clone(), Snapshot { target: NodeTarget::Identifier("alice".into()) }, CancellationToken::new())
             .await;
 
-        // Load both on-disk artifacts and reconstruct an analysis-style join.
-        let task_dir = tc.run_dir.path().join("test");
-        let topology_raw = std::fs::read_to_string(task_dir.join("topology.json")).expect("topology file must exist");
-        let beliefs_raw = std::fs::read_to_string(task_dir.join("beliefs.json")).expect("beliefs file must exist");
-        let topology: Value = serde_json::from_str(&topology_raw).expect("topology must be valid JSON");
-        let beliefs: Value = serde_json::from_str(&beliefs_raw).expect("beliefs must be valid JSON");
+        // Load both on-disk artifacts (extracted from the snapshot tarball) and reconstruct an analysis-style join.
+        let archive_path = tc.run_dir.path().join("test.tar.gz");
+        let topology_raw = crate::test_support::read_snapshot_archive_entry(&archive_path, "topology.json");
+        let beliefs_raw = crate::test_support::read_snapshot_archive_entry(&archive_path, "beliefs.json");
+        let topology: Value = serde_json::from_slice(&topology_raw).expect("topology must be valid JSON");
+        let beliefs: Value = serde_json::from_slice(&beliefs_raw).expect("beliefs must be valid JSON");
 
         let ground_truth_balance =
             topology["topology"]["channels"]["ab_f"]["balance"].as_u64().expect("ground-truth balance must round-trip");
@@ -399,7 +406,7 @@ mod tests {
         .await;
         assert_eq!(outcome, ActionOutcome::Completed);
 
-        let raw = std::fs::read_to_string(tc.run_dir.path().join("test").join("beliefs.json")).unwrap();
+        let raw = read_archive_entry(tc.run_dir.path(), "test", "beliefs.json");
         let parsed: Value = serde_json::from_str(&raw).unwrap();
         let observed = parsed["beliefs"].as_object().expect("beliefs map");
         assert!(observed.contains_key("alice"), "alice's beliefs must be present");
@@ -436,7 +443,7 @@ mod tests {
         handle(tc.ctx.clone(), Snapshot { target: NodeTarget::Keyword(TargetKeyword::All) }, CancellationToken::new())
             .await;
 
-        let raw = std::fs::read_to_string(tc.run_dir.path().join("test").join("beliefs.json")).unwrap();
+        let raw = read_archive_entry(tc.run_dir.path(), "test", "beliefs.json");
         let parsed: Value = serde_json::from_str(&raw).unwrap();
         let alice_beliefs = parsed["beliefs"]["alice"].as_object().unwrap();
         assert_eq!(alice_beliefs.len(), 1, "alice's belief survived");
@@ -479,7 +486,7 @@ mod tests {
         handle(tc.ctx.clone(), Snapshot { target: NodeTarget::Identifier("alice".into()) }, CancellationToken::new())
             .await;
 
-        let raw = std::fs::read_to_string(tc.run_dir.path().join("test").join("topology.json")).unwrap();
+        let raw = read_archive_entry(tc.run_dir.path(), "test", "topology.json");
         let parsed: Value = serde_json::from_str(&raw).unwrap();
         let written_balance = parsed["topology"]["channels"]["ab_f"]["balance"].as_u64().unwrap();
         assert_eq!(written_balance, 750_000, "local_channel_balances must take precedence over network state");
@@ -574,7 +581,7 @@ mod tests {
         handle(tc.ctx.clone(), Snapshot { target: NodeTarget::Identifier("alice".into()) }, CancellationToken::new())
             .await;
 
-        let raw = std::fs::read_to_string(tc.run_dir.path().join("test").join("brier.json")).unwrap();
+        let raw = read_archive_entry(tc.run_dir.path(), "test", "brier.json");
         let parsed: Value = serde_json::from_str(&raw).unwrap();
         let alice_brier = parsed["brier"]["alice"].as_object().expect("alice has a brier entry");
         assert!(!alice_brier.contains_key("ab_f"), "self-channel ab_f must not appear in brier['alice']");
@@ -599,7 +606,7 @@ mod tests {
         handle(tc.ctx.clone(), Snapshot { target: NodeTarget::Identifier("alice".into()) }, CancellationToken::new())
             .await;
 
-        let raw = std::fs::read_to_string(tc.run_dir.path().join("test").join("brier.json")).unwrap();
+        let raw = read_archive_entry(tc.run_dir.path(), "test", "brier.json");
         let parsed: Value = serde_json::from_str(&raw).unwrap();
         let entry = &parsed["brier"]["alice"]["bc_f"];
         let got = entry["brier"].as_f64().expect("brier present for unknown-to-observer edge");
@@ -627,7 +634,7 @@ mod tests {
         handle(tc.ctx.clone(), Snapshot { target: NodeTarget::Identifier("alice".into()) }, CancellationToken::new())
             .await;
 
-        let raw = std::fs::read_to_string(tc.run_dir.path().join("test").join("brier.json")).unwrap();
+        let raw = read_archive_entry(tc.run_dir.path(), "test", "brier.json");
         let parsed: Value = serde_json::from_str(&raw).unwrap();
         let entry = &parsed["brier"]["alice"]["phantom"];
         let got = entry["brier"].as_f64().expect("brier present for phantom edge");
@@ -655,7 +662,7 @@ mod tests {
         handle(tc.ctx.clone(), Snapshot { target: NodeTarget::Identifier("alice".into()) }, CancellationToken::new())
             .await;
 
-        let raw = std::fs::read_to_string(tc.run_dir.path().join("test").join("brier.json")).unwrap();
+        let raw = read_archive_entry(tc.run_dir.path(), "test", "brier.json");
         let parsed: Value = serde_json::from_str(&raw).unwrap();
         // alice→bob is alice's own channel (skipped). The remaining entry is bc_f.
         let entry = &parsed["brier"]["alice"]["bc_f"];
@@ -678,7 +685,7 @@ mod tests {
         handle(tc.ctx.clone(), Snapshot { target: NodeTarget::Keyword(TargetKeyword::All) }, CancellationToken::new())
             .await;
 
-        let raw = std::fs::read_to_string(tc.run_dir.path().join("test").join("beliefs.json")).unwrap();
+        let raw = read_archive_entry(tc.run_dir.path(), "test", "beliefs.json");
         let parsed: Value = serde_json::from_str(&raw).unwrap();
         let alice_map = parsed["beliefs"]["alice"].as_object().unwrap();
         let bob_map = parsed["beliefs"]["bob"].as_object().unwrap();

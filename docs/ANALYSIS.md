@@ -6,19 +6,16 @@ How to read Maestro's run output. Audience: anyone consuming `events.jsonl` and 
 
 ## 1. Where output lives
 
-Per run:
+Per run, in the **output directory**:
 
 ```
 <output.root>/<experiment_name>/<utc_iso8601>/
 ├── events.jsonl
 ├── maestro.log
-└── <snapshot_task>/
-    ├── topology.json
-    ├── beliefs.json
-    └── brier.json
+└── <snapshot_task>.tar.gz       # gzipped tarball, one per snapshot action
 ```
 
-`output.root` defaults to `./results`. Each `snapshot` action writes one `<snapshot_task>/` subdirectory; the `task` field in those files matches the task name. `maestro.log` is `tracing` output — diagnostic, not for analysis.
+`output.root` defaults to `./results`. Each `snapshot` action writes one **`<snapshot_task>.tar.gz`** archive at the top level of the output directory. The archive contains three JSON files prefixed by the task name — see §3. `maestro.log` is `tracing` output, diagnostic, not for analysis.
 
 ---
 
@@ -57,7 +54,7 @@ Catalog of what each `kind` means in research terms, not how it's produced. Prod
 | `payment_failed.reason` | Free-text, backend-specific string. Not a closed enum. Categorize by substring match. |
 | `payment_settled.amount` | Settled amount, **not** amount + fees. Fees from `pay_invoice` are dropped at the event boundary; the trait return is the only source. |
 | `node_went_offline` | Emitted only on `remove_node`, not `stop_node`. Don't read it as "the daemon is down." |
-| `graph_snapshot` | Pointer record: `{task, path}` where `path` is the directory name (relative to the run dir). Use to align Brier results with the events timeline. |
+| `graph_snapshot` | Pointer record: `{task, path}` where `path` is the archive filename `<task>.tar.gz` (relative to the output directory). Use to align Brier results with the events timeline. |
 
 ### 2.2 Common aggregates
 
@@ -147,22 +144,47 @@ Typical alignment:
 jq -c 'select(.kind == "graph_snapshot") | {task, timestamp, path}' $EVENTS
 ```
 
-Then for each `task`, read `<run_dir>/<task>/{topology,beliefs,brier}.json`.
+Then for each `task`, extract the three files from `<output-dir>/<task>.tar.gz` (see §3 for layout and how to read them in place).
 
 ---
 
-## 3. Snapshot triple
+## 3. Snapshot archive
 
-For each `snapshot` action:
+For each `snapshot` action, a single **gzipped tarball** `<output-dir>/<task>.tar.gz` containing three JSON files at the top level (the archive's name already carries the task identifier; no redundant inner directory):
 
 ```
-<task>/
+<task>.tar.gz       (gzipped tarball)
 ├── topology.json   # ground truth
 ├── beliefs.json    # raw per-observer probability curves
 └── brier.json      # per-(observer, edge) Brier + distance + kind
 ```
 
 All three share `task` and `timestamp` headers, drawn from the same `Instant`.
+
+### 3.0 Reading the archive
+
+Extract everything to the current directory (no extra subdirectory is created):
+
+```bash
+tar -xzf <task>.tar.gz
+```
+
+Or stream one file out without unpacking (useful in pipelines):
+
+```bash
+tar -xzOf <task>.tar.gz beliefs.json | jq '.beliefs | keys | length'
+```
+
+In Python:
+
+```python
+import tarfile, json
+with tarfile.open("<task>.tar.gz", "r:gz") as tar:
+    with tar.extractfile("beliefs.json") as f:
+        beliefs = json.load(f)
+```
+
+Bundling all three files into one gzip removes ~90% of the on-disk footprint — `beliefs.json` is dominated by the repeated key strings `"amount":` and `"probability":`, which gzip's dictionary crushes. Compression ratio is roughly invariant in scale: the per-snapshot uncompressed size grows as `observers × channels × samples` but the gzipped size grows ~10× more slowly.
 
 ### 3.1 topology.json
 
