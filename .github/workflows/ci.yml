@@ -1,0 +1,100 @@
+# Required secrets:
+#   DEPLOY_SSH_PRIVATE_KEY  (passphraseless PEM)
+#   DEPLOY_KNOWN_HOSTS
+#   DEPLOY_SSH_USER
+#   DEPLOY_SSH_HOST
+#
+# Server: deploy user needs NOPASSWD sudo on /usr/bin/install.
+
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: short
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: rustfmt
+        run: cargo fmt --all -- --check
+
+      - name: clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: test
+        run: cargo test --workspace --locked
+
+  deploy:
+    name: Deploy
+    needs: test
+    if: |
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-22.04
+    concurrency:
+      group: deploy-main
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --locked --bin maestro
+
+      - name: Configure SSH
+        env:
+          DEPLOY_SSH_PRIVATE_KEY: ${{ secrets.DEPLOY_SSH_PRIVATE_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_PRIVATE_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+
+      - name: Upload and install binary
+        env:
+          DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
+          DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
+        run: |
+          set -euo pipefail
+          target="${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}"
+
+          scp -i ~/.ssh/id_deploy -o StrictHostKeyChecking=yes \
+            target/release/maestro "$target:/tmp/maestro.new"
+
+          ssh -i ~/.ssh/id_deploy -o StrictHostKeyChecking=yes "$target" bash -s <<'REMOTE'
+          set -euo pipefail
+          sudo install -m 0755 -o root -g root /tmp/maestro.new /usr/local/bin/maestro
+          rm -f /tmp/maestro.new
+          /usr/local/bin/maestro --help >/dev/null
+          echo "Deployed: $(/usr/local/bin/maestro --version 2>/dev/null || echo 'maestro (no --version)')"
+          REMOTE
