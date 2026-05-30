@@ -129,8 +129,8 @@ impl NodeFactory for LndFactory {
                 "--maxpendingchannels=10".into(),
                 format!("--alias={alias}"),
                 format!("--listen=0.0.0.0:{p2p_port}"),
-                format!("--rpclisten=0.0.0.0:{grpc_port}"),
-                format!("--restlisten=0.0.0.0:{rest_port}"),
+                format!("--rpclisten=127.0.0.1:{grpc_port}"),
+                format!("--restlisten=127.0.0.1:{rest_port}"),
                 "--tlsextraip=127.0.0.1".into(),
                 "--noseedbackup".into(),
                 "--accept-keysend".into(),
@@ -162,7 +162,7 @@ impl NodeFactory for LndFactory {
                 // ECDSA fail).
                 command: vec![
                     "lncli".into(),
-                    format!("--rpcserver=localhost:{grpc_port}"),
+                    format!("--rpcserver=127.0.0.1:{grpc_port}"),
                     "--network=regtest".into(),
                     "--no-macaroons".into(),
                     "getinfo".into(),

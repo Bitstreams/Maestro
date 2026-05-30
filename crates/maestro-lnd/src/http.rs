@@ -1,8 +1,8 @@
 //! Macaroon + pinned-TLS HTTP client for LND's REST API.
 //!
 //! vs CLN: TLS is mandatory (LND has no plain-HTTP mode), pinned via `Certificate::from_pem` as an extra root. Auth is
-//! `Grpc-Metadata-macaroon: <hex>`. Errors arrive as 200-with-body or 4xx/5xx-with-body — we handle both. Untyped
-//! `Value` in, callers pick `T`.
+//! `Grpc-Metadata-macaroon: <hex>`, omitted when LND runs `--no-macaroons`. Errors arrive as 200-with-body or
+//! 4xx/5xx-with-body — we handle both. Untyped `Value` in, callers pick `T`.
 
 use reqwest::{Certificate, Client, Method, Response};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -55,9 +55,7 @@ struct Inner {
 impl HttpClient {
     /// `tls_cert_pem`: LND's `tls.cert` (PEM). `macaroon_bytes`: raw bytes, hex-encoded internally for the auth header.
     pub fn new(base: &str, tls_cert_pem: &[u8], macaroon_bytes: &[u8], timeout: Duration) -> Result<Self, HttpError> {
-        if macaroon_bytes.is_empty() {
-            return Err(HttpError::Transport("macaroon is empty".into()));
-        }
+        // Empty macaroon = LND running with --no-macaroons; the auth header is then omitted per request (SPEC §10.5).
 
         // Parsed twice because `reqwest::Certificate` isn't `Clone` and `add_root_certificate` consumes it; cheap once
         // at construction time.
@@ -109,15 +107,21 @@ impl HttpClient {
 
     /// Build a request with the macaroon header pre-set, using the unary client (timeout applies to body read).
     pub(crate) fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
-        self.inner.http.request(method, self.url(path)).header("Grpc-Metadata-macaroon", &self.inner.macaroon_hex)
+        self.with_macaroon(self.inner.http.request(method, self.url(path)))
     }
 
     /// Like `request`, but uses the streaming client (no body-read timeout). For long-lived NDJSON subscriptions.
     pub(crate) fn request_stream(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
-        self.inner
-            .http_stream
-            .request(method, self.url(path))
-            .header("Grpc-Metadata-macaroon", &self.inner.macaroon_hex)
+        self.with_macaroon(self.inner.http_stream.request(method, self.url(path)))
+    }
+
+    /// Attach the macaroon header, unless it's empty (`--no-macaroons`), in which case it's omitted (SPEC §10.5).
+    fn with_macaroon(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if self.inner.macaroon_hex.is_empty() {
+            builder
+        } else {
+            builder.header("Grpc-Metadata-macaroon", &self.inner.macaroon_hex)
+        }
     }
 
     /// Issue a unary call (POST or GET) and deserialize the result.
@@ -244,9 +248,19 @@ EKvI
 ";
 
     #[test]
-    fn rejects_empty_macaroon() {
-        let err = HttpClient::new("https://localhost:8080", VALID_PEM, b"", Duration::from_secs(5)).unwrap_err();
-        assert!(matches!(err, HttpError::Transport(_)));
+    fn empty_macaroon_is_accepted_and_header_omitted() {
+        // --no-macaroons mode: construction succeeds and no auth header is attached.
+        let c = HttpClient::new("https://localhost:8080", VALID_PEM, b"", Duration::from_secs(5)).unwrap();
+        assert!(c.inner.macaroon_hex.is_empty());
+        let req = c.request(Method::GET, "/v1/getinfo").build().unwrap();
+        assert!(!req.headers().contains_key("Grpc-Metadata-macaroon"));
+    }
+
+    #[test]
+    fn macaroon_header_set_when_present() {
+        let c = HttpClient::new("https://localhost:8080", VALID_PEM, &[0xab, 0xcd], Duration::from_secs(5)).unwrap();
+        let req = c.request(Method::GET, "/v1/getinfo").build().unwrap();
+        assert_eq!(req.headers().get("Grpc-Metadata-macaroon").unwrap().to_str().unwrap(), "abcd");
     }
 
     #[test]
