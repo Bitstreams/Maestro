@@ -312,13 +312,17 @@ impl ContainerManager {
 
         debug!(container = %spec.name, id = %created.id, "created");
 
+        // Transactional from here: any start/readiness failure removes the container, so a failed launch never leaks
+        // one. Named volumes stay the caller's to reclaim (`v: true` drops only anonymous volumes).
+        let container = Container { docker: self.docker.clone(), identifier: created.id, name: spec.name.clone() };
+
         // Empty-body errors here are almost always Docker's plain-text "port already allocated" failing to parse as
         // bollard's JSON envelope. Structural fix lives in `PortAllocator::next_free`; this is the residual safety net
         // for transient hiccups. Short budget — a persistent failure means the port really is wedged and retrying the
         // same container ID won't recover.
         let mut start_attempts = 0u32;
         loop {
-            match self.docker.start_container(&created.id, None::<StartContainerOptions<String>>).await {
+            match self.docker.start_container(&container.identifier, None::<StartContainerOptions<String>>).await {
                 Ok(()) => break,
                 Err(e) if start_attempts < 4 && format!("{e}").contains("expected value at line 1 column 1") => {
                     let backoff_ms = 200u64 << start_attempts;
@@ -331,16 +335,28 @@ impl ContainerManager {
                     );
                     tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                 }
-                Err(e) => return Err(ContainerError::Start(e)),
+                Err(e) => {
+                    let _ = self
+                        .docker
+                        .remove_container(
+                            &container.identifier,
+                            Some(RemoveContainerOptions { force: true, v: true, ..Default::default() }),
+                        )
+                        .await;
+                    return Err(ContainerError::Start(e));
+                }
             }
         }
 
-        info!(container = %spec.name, id = %created.id, "started");
+        info!(container = %spec.name, id = %container.identifier, "started");
 
-        let container = Container { docker: self.docker.clone(), identifier: created.id, name: spec.name.clone() };
-
-        if let Some(probe) = &spec.readiness {
-            run_readiness_probe(&container, probe).await?;
+        if let Some(probe) = &spec.readiness
+            && let Err(e) = run_readiness_probe(&container, probe).await
+        {
+            if let Err(re) = container.remove().await {
+                warn!(container = %spec.name, error = %re, "cleanup: remove after readiness failure failed");
+            }
+            return Err(e);
         }
 
         Ok(container)

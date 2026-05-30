@@ -76,6 +76,32 @@ impl ClnFactory {
     pub fn p2p_port_for(&self, alias: &str) -> Option<u16> {
         self.p2p_ports.lock().ok()?.get(alias).copied()
     }
+
+    /// `createrune` + build the `Cln` client. Split out so `provision` can tear the node fully down on any
+    /// post-launch failure (SPEC §10.5).
+    async fn build_client(&self, container: &Container, alias: &str, rest_port: u16) -> Result<Cln, ClnFactoryError> {
+        // Auth is the in-memory rune; no on-disk creds. `createrune` returns `{rune, unique_id}` JSON.
+        let exec_out =
+            container.exec(&["lightning-cli", "--regtest", "createrune"]).await.map_err(ClnFactoryError::Container)?;
+        if exec_out.exit_code != 0 {
+            return Err(ClnFactoryError::Rune(format!(
+                "createrune exited {} stderr={}",
+                exec_out.exit_code, exec_out.stderr
+            )));
+        }
+        let rune = parse_rune(&exec_out.stdout)
+            .ok_or_else(|| ClnFactoryError::Rune(format!("could not parse rune from: {}", exec_out.stdout)))?;
+        info!(alias, "CLN rune created");
+        let config = ClnConfig {
+            rune,
+            base_url: format!("http://127.0.0.1:{rest_port}"),
+            // Generous: a single open can stall on post-mine bitcoind contention at scale (see SPEC §10.3).
+            timeout: Duration::from_secs(120),
+            observer: alias.to_string(),
+            event_buffer: 256,
+        };
+        Cln::new(config).map_err(ClnFactoryError::Client)
+    }
 }
 
 #[async_trait]
@@ -145,34 +171,34 @@ impl NodeFactory for ClnFactory {
             network_mode: Some("host".into()),
         };
         info!(name = %spec.name, %rest_port, %p2p_port, "launching CLN container");
-        let container = self.cm.launch(&spec).await.map_err(ClnFactoryError::Container)?;
-
-        // Auth is the in-memory rune; no on-disk creds (SPEC §10.5). `createrune` returns `{rune, unique_id}` JSON.
-        let exec_out =
-            container.exec(&["lightning-cli", "--regtest", "createrune"]).await.map_err(ClnFactoryError::Container)?;
-        if exec_out.exit_code != 0 {
-            return Err(Box::new(ClnFactoryError::Rune(format!(
-                "createrune exited {} stderr={}",
-                exec_out.exit_code, exec_out.stderr
-            ))));
-        }
-        let rune = parse_rune(&exec_out.stdout)
-            .ok_or_else(|| ClnFactoryError::Rune(format!("could not parse rune from: {}", exec_out.stdout)))?;
-        info!(alias, "CLN rune created");
-
-        let config = ClnConfig {
-            rune,
-            base_url: format!("http://127.0.0.1:{rest_port}"),
-            // Generous: a single open can stall on post-mine bitcoind contention at scale (see SPEC §10.3).
-            timeout: Duration::from_secs(120),
-            observer: alias.to_string(),
-            event_buffer: 256,
+        // Transactional: any failure tears the node fully down (container + volume) so a half-initialized volume
+        // can't poison a retry (SPEC §10.5).
+        let volume = format!("{CONTAINER_NAME_PREFIX}cln-{alias}");
+        let container = match self.cm.launch(&spec).await {
+            Ok(c) => c,
+            // launch already removed its own container; reclaim the volume.
+            Err(e) => {
+                if let Err(ve) = self.cm.remove_volume(&volume).await {
+                    warn!(error = %ve, alias, "CLN provision cleanup: volume remove failed");
+                }
+                return Err(Box::new(ClnFactoryError::Container(e)));
+            }
         };
-        let cln = Cln::new(config).map_err(ClnFactoryError::Client)?;
-
-        self.containers.lock().await.insert(alias.to_string(), NodeHandle { container });
-
-        Ok(Arc::new(cln))
+        match self.build_client(&container, alias, rest_port).await {
+            Ok(cln) => {
+                self.containers.lock().await.insert(alias.to_string(), NodeHandle { container });
+                Ok(Arc::new(cln))
+            }
+            Err(e) => {
+                if let Err(re) = container.remove().await {
+                    warn!(error = %re, alias, "CLN provision cleanup: container remove failed");
+                }
+                if let Err(ve) = self.cm.remove_volume(&volume).await {
+                    warn!(error = %ve, alias, "CLN provision cleanup: volume remove failed");
+                }
+                Err(Box::new(e))
+            }
+        }
     }
 
     async fn graceful_stop(&self, alias: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {

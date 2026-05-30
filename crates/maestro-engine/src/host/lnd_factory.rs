@@ -84,6 +84,25 @@ impl LndFactory {
     pub fn p2p_port_for(&self, alias: &str) -> Option<u16> {
         self.p2p_ports.lock().ok()?.get(alias).copied()
     }
+
+    /// Read the PEM cert via exec + build the in-memory `Lnd` client (--no-macaroons → empty macaroon bytes). Split
+    /// out so `provision` can tear the node fully down on any post-launch failure (SPEC §10.5).
+    async fn build_client(&self, container: &Container, alias: &str, rest_port: u16) -> Result<Lnd, LndFactoryError> {
+        let cert = container.exec(&["cat", "/root/.lnd/tls.cert"]).await.map_err(LndFactoryError::Container)?;
+        if cert.exit_code != 0 {
+            return Err(LndFactoryError::TlsRead(format!("exit={} stderr={}", cert.exit_code, cert.stderr.trim())));
+        }
+        let config = LndConfig {
+            tls_cert_path: PathBuf::new(),
+            macaroon_path: PathBuf::new(),
+            base_url: format!("https://127.0.0.1:{rest_port}"),
+            // Generous: a single open can stall on post-mine bitcoind contention at scale (see SPEC §10.3).
+            timeout: Duration::from_secs(120),
+            observer: alias.to_string(),
+            event_buffer: 256,
+        };
+        Lnd::new_with_creds(config, cert.stdout.as_bytes(), &[]).map_err(LndFactoryError::Client)
+    }
 }
 
 #[async_trait]
@@ -173,29 +192,34 @@ impl NodeFactory for LndFactory {
             network_mode: Some("host".into()),
         };
         info!(name = %spec.name, %rest_port, %grpc_port, %p2p_port, "launching LND container");
-        let container = self.cm.launch(&spec).await.map_err(LndFactoryError::Container)?;
-
-        // In-memory creds (SPEC §10.5): --no-macaroons, and the PEM cert read out of the volume via exec.
-        let cert = container.exec(&["cat", "/root/.lnd/tls.cert"]).await.map_err(LndFactoryError::Container)?;
-        if cert.exit_code != 0 {
-            return Err(
-                LndFactoryError::TlsRead(format!("exit={} stderr={}", cert.exit_code, cert.stderr.trim())).into()
-            );
-        }
-        let config = LndConfig {
-            tls_cert_path: PathBuf::new(),
-            macaroon_path: PathBuf::new(),
-            base_url: format!("https://127.0.0.1:{rest_port}"),
-            // Generous: a single open can stall on post-mine bitcoind contention at scale (see SPEC §10.3).
-            timeout: Duration::from_secs(120),
-            observer: alias.to_string(),
-            event_buffer: 256,
+        // Transactional: any failure tears the node fully down (container + volume) so a half-initialized volume
+        // can't poison a retry (SPEC §10.5).
+        let volume = format!("{CONTAINER_NAME_PREFIX}lnd-{alias}");
+        let container = match self.cm.launch(&spec).await {
+            Ok(c) => c,
+            // launch already removed its own container; reclaim the volume.
+            Err(e) => {
+                if let Err(ve) = self.cm.remove_volume(&volume).await {
+                    warn!(error = %ve, alias, "LND provision cleanup: volume remove failed");
+                }
+                return Err(Box::new(LndFactoryError::Container(e)));
+            }
         };
-        let lnd = Lnd::new_with_creds(config, cert.stdout.as_bytes(), &[]).map_err(LndFactoryError::Client)?;
-
-        self.containers.lock().await.insert(alias.to_string(), NodeHandle { container });
-
-        Ok(Arc::new(lnd))
+        match self.build_client(&container, alias, rest_port).await {
+            Ok(lnd) => {
+                self.containers.lock().await.insert(alias.to_string(), NodeHandle { container });
+                Ok(Arc::new(lnd))
+            }
+            Err(e) => {
+                if let Err(re) = container.remove().await {
+                    warn!(error = %re, alias, "LND provision cleanup: container remove failed");
+                }
+                if let Err(ve) = self.cm.remove_volume(&volume).await {
+                    warn!(error = %ve, alias, "LND provision cleanup: volume remove failed");
+                }
+                Err(Box::new(e))
+            }
+        }
     }
 
     async fn graceful_stop(&self, alias: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
