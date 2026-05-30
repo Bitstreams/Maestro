@@ -14,7 +14,7 @@ use tracing::trace;
 
 pub use crate::BitcoindAuth as RpcAuth;
 
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// `Rpc` = bitcoind's error envelope. `Transport` = anything below (DNS/TCP/TLS/HTTP). `Decode` = body didn't parse or
 /// `result` mismatched the caller's `T`. `Timeout` = deadline.
@@ -56,7 +56,7 @@ struct Inner {
 }
 
 impl RpcClient {
-    /// 30s per-call timeout.
+    /// 120s per-call timeout — headroom for mines/funding RPCs under the post-provision sync storm.
     pub fn new(url: &str, auth: BitcoindAuth, wallet: Option<String>) -> Result<Self, RpcError> {
         Self::with_timeout(url, auth, wallet, DEFAULT_TIMEOUT)
     }

@@ -95,6 +95,26 @@ where
     // `topology.channels` is directional (2 records per Lightning channel) — report the Lightning-channel count.
     info!(nodes = topology.nodes.len(), channels = topology.channels.len() / 2, "starting bring-up");
 
+    // Pre-mine the whole funding need before provisioning, while bitcoind is unloaded — running it after the daemons
+    // are up makes `generatetoaddress` contend with their initial-sync storm and time out. Targets sum capacity on
+    // the canonical (lex-smaller-source) side; `topology.channels` is directional. See SPEC §10.3.
+    let mut targets: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    for ch in topology.channels.values() {
+        if ch.source < ch.destination {
+            *targets.entry(ch.source.clone()).or_default() += ch.capacity;
+        }
+    }
+    for amount in targets.values_mut() {
+        *amount = crate::funding::target_msat(*amount, &funding);
+    }
+    const BTC_MSAT: u64 = 100_000_000_000;
+    let total_need: u64 = targets.values().sum();
+    if total_need > 50 * BTC_MSAT {
+        let premine = (total_need.div_ceil(50 * BTC_MSAT) + 120) as u32; // +100 maturity lag, +20 margin
+        info!(need_btc = total_need / BTC_MSAT, premine, "pre-mining mature coins to cover funding");
+        settlement.mine_blocks(premine, None).await.map_err(StartupError::Mine)?;
+    }
+
     let mut forwarder_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
     // Per-node work (provision → register → identifier → subscribe) runs concurrently up to BRING_UP_PARALLELISM;
@@ -147,27 +167,8 @@ where
 
     // Fund every source-of-channel node from settlement, then confirm all funding txs in one mine (below). The
     // raised bitcoind mempool limits (bitcoind.rs) let the funding txs chain unconfirmed through wallet change, so
-    // we don't mine per-send — that stormed a full-network block sync on every source. Sum capacity on the
-    // canonical (lex-smaller-source) side only — `topology.channels` is directional. See SPEC §10.3.
-    let mut targets: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
-    for ch in topology.channels.values() {
-        if ch.source < ch.destination {
-            *targets.entry(ch.source.clone()).or_default() += ch.capacity;
-        }
-    }
-    for amount in targets.values_mut() {
-        *amount = crate::funding::target_msat(*amount, &funding);
-    }
-    // Mine enough mature coins up front to cover the whole funding need. bitcoind's pre-mine leaves only ~1
-    // spendable coinbase (~50 BTC), but a single source can need hundreds, and funding order is
-    // nondeterministic — so a big source funded early would fail "insufficient funds". See SPEC §10.3.
-    const BTC_MSAT: u64 = 100_000_000_000;
-    let total_need: u64 = targets.values().sum();
-    if total_need > 50 * BTC_MSAT {
-        let premine = (total_need.div_ceil(50 * BTC_MSAT) + 120) as u32; // +100 maturity lag, +20 margin
-        info!(need_btc = total_need / BTC_MSAT, premine, "pre-mining mature coins to cover funding");
-        settlement.mine_blocks(premine, None).await.map_err(StartupError::Mine)?;
-    }
+    // we don't mine per-send — that stormed a full-network block sync on every source. Targets and the up-front
+    // pre-mine were computed before provisioning (above). See SPEC §10.3.
     for (alias, target_msat) in &targets {
         let Some(backend) = backends.get(alias) else { continue };
         crate::funding::top_up(alias, &backend, &settlement, *target_msat)
