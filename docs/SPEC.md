@@ -932,6 +932,16 @@ Execution per task:
 
 Cancellation cascades via `tokio_util::sync::CancellationToken`: master cancels per-task tokens; per-task tokens cancel running actions.
 
+### 10.5 Daemon containers
+
+Each Lightning daemon is one container, arranged so the host never holds daemon state on disk:
+
+- **Config as flags.** Every daemon setting is a command-line flag — there is no config file, hence no bind mount to deliver one. (CLN's flags are appended to the image entrypoint, which pins `--network=regtest`.)
+- **Data in a per-alias named Docker volume** (`maestro-{lnd,cln}-<alias>`) at the daemon's data dir — Docker-managed, never a host directory, so the daemon's root-owned files never reach the host filesystem (no chown, no host-side cleanup, no leaked directories). The volume **survives container removal**: `graceful_stop` (StopNode) removes only the container, so `StartNode`'s re-`provision` re-mounts the same volume and the daemon resumes its wallet identity, channels, and routing learnings. `decommission` (RemoveNode / tear-down) removes the container *and* the volume via `remove_volume` — a container's `rm -v` drops only anonymous volumes, not named ones.
+- **Credentials in-memory**, never read from a host path. LND runs `--no-macaroons` (regtest has no untrusted access, and it avoids reading the binary macaroon back over the text-only `exec` channel); its PEM `tls.cert` is `cat`'d out of the container via `exec` and handed to the in-memory client. CLN's rune is minted via `createrune` over `exec`, and CLNRest is plain HTTP — no on-disk credential at all.
+
+There are no bind mounts: the host filesystem stays clean, and a stop/start round-trips the daemon's full state.
+
 ---
 
 ## 11. State and event flow

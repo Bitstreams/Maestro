@@ -9,6 +9,7 @@ use bollard::errors::Error as BollardError;
 use bollard::exec::{CreateExecOptions, StartExecResults};
 use bollard::image::CreateImageOptions;
 use bollard::models::{HostConfig, Mount as BollardMount, MountTypeEnum, PortBinding};
+use bollard::volume::RemoveVolumeOptions;
 use futures_util::StreamExt;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -30,6 +31,8 @@ pub enum ContainerError {
     Stop(#[source] BollardError),
     #[error("container remove error: {0}")]
     Remove(#[source] BollardError),
+    #[error("volume remove error: {0}")]
+    RemoveVolume(#[source] BollardError),
     #[error("exec error: {0}")]
     Exec(#[source] BollardError),
     #[error("readiness probe failed: {0}")]
@@ -42,9 +45,17 @@ pub enum ContainerError {
     Config(String),
 }
 
+/// Where a mount's data lives: a host bind path, or a named Docker volume (survives container removal,
+/// reclaimed via [`ContainerManager::remove_volume`]).
+#[derive(Debug, Clone)]
+pub enum MountSource {
+    Host(PathBuf),
+    Volume(String),
+}
+
 #[derive(Debug, Clone)]
 pub struct Mount {
-    pub host_path: PathBuf,
+    pub source: MountSource,
     pub container_path: PathBuf,
     pub read_only: bool,
 }
@@ -253,6 +264,15 @@ impl ContainerManager {
         }
     }
 
+    /// Remove a named volume. `force` so a stale volume from a crashed run doesn't block re-creation. Named
+    /// volumes survive container removal, so this is the explicit reclaim at decommission.
+    pub async fn remove_volume(&self, name: &str) -> Result<(), ContainerError> {
+        self.docker
+            .remove_volume(name, Some(RemoveVolumeOptions { force: true }))
+            .await
+            .map_err(ContainerError::RemoveVolume)
+    }
+
     /// Pull, create, start, await readiness.
     pub async fn launch(&self, spec: &ContainerSpec) -> Result<Container, ContainerError> {
         self.ensure_image(&spec.image).await?;
@@ -351,12 +371,18 @@ fn build_host_config(spec: &ContainerSpec) -> Result<HostConfig, ContainerError>
     let mounts: Vec<BollardMount> = spec
         .mounts
         .iter()
-        .map(|m| BollardMount {
-            target: Some(m.container_path.to_string_lossy().into_owned()),
-            source: Some(m.host_path.to_string_lossy().into_owned()),
-            typ: Some(MountTypeEnum::BIND),
-            read_only: Some(m.read_only),
-            ..Default::default()
+        .map(|m| {
+            let (typ, source) = match &m.source {
+                MountSource::Host(p) => (MountTypeEnum::BIND, p.to_string_lossy().into_owned()),
+                MountSource::Volume(name) => (MountTypeEnum::VOLUME, name.clone()),
+            };
+            BollardMount {
+                target: Some(m.container_path.to_string_lossy().into_owned()),
+                source: Some(source),
+                typ: Some(typ),
+                read_only: Some(m.read_only),
+                ..Default::default()
+            }
         })
         .collect();
 
