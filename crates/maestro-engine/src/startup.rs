@@ -73,20 +73,30 @@ const BRING_UP_PARALLELISM: usize = 16;
 /// Mine after every batch of opens so the per-node pending-channel count stays under LND's hardcoded limit. See
 /// SPEC §10.3.
 const OPEN_BATCH_SIZE: usize = 45;
-const OPEN_BATCH_SETTLE_MS: u64 = 5_000;
+
+/// Settle before probing so the brief pre-storm lull doesn't read as a drained queue. See SPEC §8b.
+const POST_MINE_FLOOR: Duration = Duration::from_secs(1);
+
+/// Hard cap on the adaptive drain so bring-up can't hang if the storm never clears. See SPEC §8b.
+const POST_MINE_DRAIN_BUDGET: Duration = Duration::from_secs(60);
 
 /// How long to wait for the remote daemon's wallet to catch up to the chain tip before failing an open.
 const OPEN_READY_BUDGET: Duration = Duration::from_secs(120);
 
-/// Transient open rejections worth retrying: the remote's wallet is still syncing, or it's briefly unreachable
-/// (transport/timeout). Everything else is a genuine rejection. See SPEC §10.3.
+/// Transient open rejections worth retrying: the remote's wallet is still syncing, it's briefly unreachable
+/// (transport/timeout), or the shared bitcoind's RPC work queue is momentarily saturated by the post-mine sync
+/// storm — bitcoind returns HTTP 503 "Work queue depth exceeded", surfaced through the daemon's funding call as a
+/// `Remote` error. Everything else is a genuine rejection. See SPEC §10.3.
 fn remote_not_ready(e: &maestro_backend::BackendError) -> bool {
     use maestro_backend::BackendError;
     if matches!(e, BackendError::Transport(_) | BackendError::Timeout) {
         return true;
     }
     let msg = e.to_string();
-    msg.contains("fully synced") || msg.contains("still syncing") || msg.contains("in the process of starting")
+    msg.contains("fully synced")
+        || msg.contains("still syncing")
+        || msg.contains("in the process of starting")
+        || msg.contains("Work queue depth exceeded")
 }
 
 /// Open a channel, retrying `remote_not_ready` rejections within `OPEN_READY_BUDGET`; terminal errors fall through.
@@ -109,6 +119,27 @@ async fn open_channel_when_ready(
             }
             Err(e) => return Err(e),
         }
+    }
+}
+
+/// Block until the post-mine sync storm drains: probe bitcoind until it answers within `probe_timeout` (served
+/// without queuing → drained), bounded by `POST_MINE_DRAIN_BUDGET`; stragglers fall to `open_channel_when_ready`'s
+/// retry. See SPEC §8b/§10.3.
+async fn drain_post_mine_storm(settlement: &Arc<dyn SettlementBackend>, probe_timeout: Duration) {
+    tokio::time::sleep(POST_MINE_FLOOR).await;
+    let started = tokio::time::Instant::now();
+    let mut delay = Duration::from_millis(200);
+    loop {
+        // Prompt `Ok` → served without queuing → drained. Timeout or error (e.g. 503) → still storming; keep waiting.
+        if let Ok(Ok(_)) = tokio::time::timeout(probe_timeout, settlement.block_height()).await {
+            return;
+        }
+        if started.elapsed() >= POST_MINE_DRAIN_BUDGET {
+            warn!(?probe_timeout, elapsed = ?started.elapsed(), "post-mine storm still saturating bitcoind past budget; resuming opens");
+            return;
+        }
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_secs(2));
     }
 }
 
@@ -267,6 +298,13 @@ where
         }
     }
 
+    // Calibrate the drain's "prompt" threshold to this host: time one cheap RPC while bitcoind is idle. See SPEC §8b.
+    let probe_timeout = {
+        let t = std::time::Instant::now();
+        let _ = settlement.block_height().await;
+        (t.elapsed() * 8).max(Duration::from_millis(200))
+    };
+
     // Open each Lightning channel once, on the canonical side (`source < destination`). Both directional records in
     // `topology.channels` get their alias bound to the same daemon-id and a synthetic `ChannelOpened` emitted so
     // `Network::apply` keeps both Channel records around.
@@ -334,7 +372,7 @@ where
         if opens_since_mine == OPEN_BATCH_SIZE {
             opens_since_mine = 0;
             settlement.mine_blocks(confirmation_blocks, None).await.map_err(StartupError::Mine)?;
-            tokio::time::sleep(Duration::from_millis(OPEN_BATCH_SETTLE_MS)).await;
+            drain_post_mine_storm(&settlement, probe_timeout).await;
         }
     }
 
@@ -747,5 +785,90 @@ mod tests {
         let decommissioned: std::collections::BTreeSet<String> = factory.decommissioned().into_iter().collect();
         assert_eq!(decommissioned, pre_teardown, "every successfully-provisioned alias must be decommissioned");
         assert_eq!(backends.len(), 0, "registry must be drained after teardown");
+    }
+
+    /// Regression: a single transient bitcoind 503 during the post-mine sync storm must NOT be treated as terminal.
+    /// It arrives as `Remote(...)` (not Transport/Timeout) carrying bitcoind's verbatim "Work queue depth exceeded" —
+    /// the exact payload that aborted the 850-node ba_topology bring-up after edge `e226`.
+    #[test]
+    fn work_queue_503_is_retryable() {
+        use maestro_backend::BackendError;
+        // Verbatim payload an LND funding call surfaced when the shared bitcoind's RPC queue overflowed.
+        let storm = BackendError::Remote("status code: 503, response: \"Work queue depth exceeded\"".into());
+        assert!(remote_not_ready(&storm), "bitcoind work-queue 503 must be ridden out within the open-ready budget");
+
+        // The other transient classes still classify as retryable.
+        assert!(remote_not_ready(&BackendError::Timeout));
+        assert!(remote_not_ready(&BackendError::Transport("connection reset".into())));
+        assert!(remote_not_ready(&BackendError::Remote("wallet still syncing to chain".into())));
+
+        // A genuine rejection stays terminal so real failures still abort bring-up.
+        assert!(!remote_not_ready(&BackendError::Remote("channel capacity below dust limit".into())));
+    }
+
+    /// Settlement whose `block_height` reports the bitcoind RPC queue as saturated (an `Err`, like a 503) for the
+    /// first `clears_after` probes, then drains (`Ok`). Models the post-mine storm subsiding.
+    struct StormSettlement {
+        probes: std::sync::atomic::AtomicUsize,
+        clears_after: usize,
+    }
+    #[async_trait::async_trait]
+    impl SettlementBackend for StormSettlement {
+        async fn start(&mut self) -> Result<(), maestro_backend::BackendError> {
+            Ok(())
+        }
+        async fn stop(&mut self) -> Result<(), maestro_backend::BackendError> {
+            Ok(())
+        }
+        async fn mine_block(
+            &self,
+            _: Option<&str>,
+        ) -> Result<maestro_backend::BlockHash, maestro_backend::BackendError> {
+            Ok(maestro_backend::BlockHash("h".into()))
+        }
+        async fn send_to_address(
+            &self,
+            _: &str,
+            _: u64,
+        ) -> Result<maestro_backend::TransactionIdentifier, maestro_backend::BackendError> {
+            Ok(maestro_backend::TransactionIdentifier("tx".into()))
+        }
+        async fn block_height(&self) -> Result<u64, maestro_backend::BackendError> {
+            let n = self.probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n < self.clears_after {
+                Err(maestro_backend::BackendError::Remote(
+                    "status code: 503, response: \"Work queue depth exceeded\"".into(),
+                ))
+            } else {
+                Ok(1)
+            }
+        }
+        async fn subscribe_events(
+            &self,
+        ) -> Result<futures::stream::BoxStream<'static, NetworkEvent>, maestro_backend::BackendError> {
+            Ok(Box::pin(futures::stream::empty()))
+        }
+    }
+
+    /// The drain keeps probing across the saturated window and resumes only once bitcoind answers promptly again.
+    #[tokio::test(start_paused = true)]
+    async fn drain_loops_until_bitcoind_drains() {
+        use std::sync::atomic::Ordering;
+        let storm = Arc::new(StormSettlement { probes: Default::default(), clears_after: 3 });
+        let settlement: Arc<dyn SettlementBackend> = storm.clone();
+        drain_post_mine_storm(&settlement, Duration::from_secs(5)).await;
+        // 3 saturated probes + at least one that succeeded.
+        assert!(storm.probes.load(Ordering::SeqCst) >= 4, "should keep probing until the queue drains");
+    }
+
+    /// If the storm never clears, the drain must give up at the budget rather than hang bring-up forever.
+    #[tokio::test(start_paused = true)]
+    async fn drain_resumes_after_budget_when_storm_never_clears() {
+        use std::sync::atomic::Ordering;
+        let storm = Arc::new(StormSettlement { probes: Default::default(), clears_after: usize::MAX });
+        let settlement: Arc<dyn SettlementBackend> = storm.clone();
+        drain_post_mine_storm(&settlement, Duration::from_secs(5)).await;
+        // It returned (didn't hang) and clearly retried across the budget window before resuming.
+        assert!(storm.probes.load(Ordering::SeqCst) > 5, "should retry across the budget before giving up");
     }
 }
