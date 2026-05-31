@@ -439,6 +439,10 @@ async fn run_readiness_probe(container: &Container, probe: &ReadinessProbe) -> R
     let mut last = String::from("no probe attempt completed");
     loop {
         if started.elapsed() > probe.timeout {
+            // Capture the daemon's own output before the caller removes the container — the probe's "connection
+            // refused" says nothing about *why* it never came up (e.g. stuck syncing or waiting on bitcoind).
+            let tail = tail_container_logs(container, 40).await;
+            let last = format!("{last}\n  --- {} last output ---\n{tail}", container.name);
             return Err(ContainerError::ReadinessTimeout { timeout: probe.timeout, last });
         }
         let command: Vec<&str> = probe.command.iter().map(String::as_str).collect();

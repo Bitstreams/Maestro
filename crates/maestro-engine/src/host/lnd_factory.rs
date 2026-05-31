@@ -18,7 +18,7 @@ use maestro_types::Implementation;
 use std::sync::Mutex as SyncMutex;
 use thiserror::Error;
 use tokio::sync::Mutex;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::actions::lifecycle::NodeFactory;
 use crate::backends::DynBackend;
@@ -115,12 +115,12 @@ impl NodeFactory for LndFactory {
         if implementation != Implementation::Lnd {
             return Err(Box::new(LndFactoryError::WrongImpl(implementation)));
         }
-        let (rest_port, grpc_port, p2p_port) = {
+        let (rest_port, grpc_port, p2p_port, first_provision) = {
             let mut p2p = self.p2p_ports.lock().expect("p2p_ports poisoned");
             let mut rest = self.rest_ports.lock().expect("rest_ports poisoned");
             let mut grpc = self.grpc_ports.lock().expect("grpc_ports poisoned");
             match (rest.get(alias).copied(), grpc.get(alias).copied(), p2p.get(alias).copied()) {
-                (Some(r), Some(g), Some(p)) => (r, g, p),
+                (Some(r), Some(g), Some(p)) => (r, g, p, false),
                 _ => {
                     let r = self.rest_alloc.next_free();
                     let g = self.grpc_alloc.next_free();
@@ -128,7 +128,7 @@ impl NodeFactory for LndFactory {
                     rest.insert(alias.into(), r);
                     grpc.insert(alias.into(), g);
                     p2p.insert(alias.into(), p);
-                    (r, g, p)
+                    (r, g, p, true)
                 }
             }
         };
@@ -195,6 +195,11 @@ impl NodeFactory for LndFactory {
         // Transactional: any failure tears the node fully down (container + volume) so a half-initialized volume
         // can't poison a retry (SPEC §10.5).
         let volume = format!("{CONTAINER_NAME_PREFIX}lnd-{alias}");
+        // First provision resets the volume — bitcoind is ephemeral per run, so stale chain state/channels from a
+        // prior run are invalid against the fresh chain. StartNode re-provisions keep it. See SPEC §10.5.
+        if first_provision && let Err(e) = self.cm.remove_volume(&volume).await {
+            debug!(error = %e, alias, "no stale LND volume to reclaim");
+        }
         let container = match self.cm.launch(&spec).await {
             Ok(c) => c,
             // launch already removed its own container; reclaim the volume.

@@ -20,7 +20,7 @@ use maestro_types::Implementation;
 use std::sync::Mutex as SyncMutex;
 use thiserror::Error;
 use tokio::sync::Mutex;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::actions::lifecycle::NodeFactory;
 use crate::backends::DynBackend;
@@ -115,17 +115,17 @@ impl NodeFactory for ClnFactory {
             return Err(Box::new(ClnFactoryError::WrongImpl(implementation)));
         }
         // Reuse ports across stop/start so peer_address stays stable and existing ClnConfig references don't go stale.
-        let (rest_port, p2p_port) = {
+        let (rest_port, p2p_port, first_provision) = {
             let mut p2p = self.p2p_ports.lock().expect("p2p_ports poisoned");
             let mut rest = self.rest_ports.lock().expect("rest_ports poisoned");
             match (rest.get(alias).copied(), p2p.get(alias).copied()) {
-                (Some(r), Some(p)) => (r, p),
+                (Some(r), Some(p)) => (r, p, false),
                 _ => {
                     let r = self.rest_alloc.next_free();
                     let p = self.p2p_alloc.next_free();
                     rest.insert(alias.into(), r);
                     p2p.insert(alias.into(), p);
-                    (r, p)
+                    (r, p, true)
                 }
             }
         };
@@ -174,6 +174,11 @@ impl NodeFactory for ClnFactory {
         // Transactional: any failure tears the node fully down (container + volume) so a half-initialized volume
         // can't poison a retry (SPEC §10.5).
         let volume = format!("{CONTAINER_NAME_PREFIX}cln-{alias}");
+        // First provision resets the volume — bitcoind is ephemeral per run, so a stale volume from a prior run
+        // makes CLN abort ("bitcoind has gone backwards"). StartNode re-provisions keep it. See SPEC §10.5.
+        if first_provision && let Err(e) = self.cm.remove_volume(&volume).await {
+            debug!(error = %e, alias, "no stale CLN volume to reclaim");
+        }
         let container = match self.cm.launch(&spec).await {
             Ok(c) => c,
             // launch already removed its own container; reclaim the volume.
