@@ -962,6 +962,8 @@ Producers:
 - Action handlers (payment lifecycle, `ChannelOpened`/`ChannelClosed` synthesis, `NodeWentOffline` from `RemoveNode`).
 - The engine itself (`Experiment*`, `BringUpComplete`, `Task*`).
 
+The LND forwarder opens its streams (channels, peers, blocks, HTLCs) as independent REST subscriptions. LND's chain-notifier and htlc-router subsystems initialize well after its HTTP listener — slower still under a many-node bring-up, where every daemon syncs the chain off one bitcoind — so an open can return 5xx (`chain notifier RPC is still in the process of starting`) for a while after the node is otherwise responsive. Each open retries with capped exponential backoff up to a generous budget; giving up early would permanently lose that observer's stream. The retry lives in the spawned forwarder task, so it never blocks provisioning.
+
 Consumers:
 
 - The state task (applies events to `Network`).

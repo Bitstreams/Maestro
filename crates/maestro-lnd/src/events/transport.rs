@@ -95,24 +95,29 @@ fn is_retryable(e: &streaming::StreamError) -> bool {
     }
 }
 
-/// Bounded exponential backoff: chain-notifier/htlc router come up later than the LND HTTP listener, so first GETs
-/// often fail. Cumulative ~7.7s (200+500+1000+2000+4000 ms) before giving up.
+/// Retry budget + per-attempt backoff cap for opening an event stream; generous because LND's subsystems come up late
+/// under a many-node bring-up (rationale in SPEC §11.2).
+const OPEN_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(300);
+const OPEN_RETRY_MAX_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
+
 async fn open_retry<F, Fut>(path: &str, mut open: F) -> Result<StreamHandle, streaming::StreamError>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<StreamHandle, streaming::StreamError>>,
 {
-    for delay_ms in [200u64, 500, 1000, 2000, 4000] {
+    let started = std::time::Instant::now();
+    let mut delay = std::time::Duration::from_millis(200);
+    loop {
         match open().await {
             Ok(s) => return Ok(s),
-            Err(e) if is_retryable(&e) => {
-                debug!(path, error = %e, delay_ms, "stream open retry");
-                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            Err(e) if is_retryable(&e) && started.elapsed() < OPEN_RETRY_BUDGET => {
+                debug!(path, error = %e, ?delay, "stream open retry");
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(OPEN_RETRY_MAX_DELAY);
             }
             Err(e) => return Err(e),
         }
     }
-    open().await
 }
 
 fn spawn_channel_event_stream(
