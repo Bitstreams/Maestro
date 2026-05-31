@@ -77,6 +77,39 @@ const BRING_UP_PARALLELISM: usize = 16;
 const OPEN_BATCH_SIZE: usize = 45;
 const OPEN_BATCH_SETTLE_MS: u64 = 5_000;
 
+/// How long to wait for the remote daemon's wallet to catch up to the chain tip before failing an open.
+const OPEN_READY_BUDGET: Duration = Duration::from_secs(120);
+
+/// True while the remote isn't ready yet — its wallet is still syncing to the tip; everything else is terminal.
+fn remote_not_ready(e: &maestro_backend::BackendError) -> bool {
+    let msg = e.to_string();
+    msg.contains("fully synced") || msg.contains("still syncing") || msg.contains("in the process of starting")
+}
+
+/// Open a channel once the remote daemon is ready. While its wallet lags the chain tip it rejects with "wallet is
+/// fully synced", so we wait — re-attempting as we go — until it catches up (common at scale, where every daemon
+/// syncs off one bitcoind). Genuine rejections fall through immediately. See SPEC §10.3.
+async fn open_channel_when_ready(
+    backend: &crate::backends::DynBackend,
+    peer: &str,
+    capacity: u64,
+    push: u64,
+) -> Result<String, maestro_backend::BackendError> {
+    let started = std::time::Instant::now();
+    let mut delay = Duration::from_millis(500);
+    loop {
+        match backend.open_channel(peer, capacity, push).await {
+            Ok(id) => return Ok(id),
+            Err(e) if started.elapsed() < OPEN_READY_BUDGET && remote_not_ready(&e) => {
+                debug!(error = %e, ?delay, "open_channel: waiting for remote to catch up to chain tip");
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(5));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn bring_up<F>(
     topology: &Network,
@@ -263,8 +296,7 @@ where
         // (= counterparty's outbound) which equals `capacity - ch.balance` by the loader's pair invariant. The
         // topology must keep the funder side ≥ reserve + commit fee or the open fails (see SPEC §6).
         let push = ch.capacity.saturating_sub(ch.balance);
-        let daemon_identifier = backend
-            .open_channel(&destination_public_key, ch.capacity, push)
+        let daemon_identifier = open_channel_when_ready(&backend, &destination_public_key, ch.capacity, push)
             .await
             .map_err(|source| StartupError::OpenChannel { alias: channel_alias.clone(), source })?;
         // Both directions share one daemon-side channel identifier; bind each user alias to it.
