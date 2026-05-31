@@ -66,29 +66,31 @@ pub enum StartupError {
 /// so tests can fake it).
 pub use crate::funding::FundingParams;
 
-/// Concurrent in-flight `factory.provision` calls during bring-up. High enough to keep Docker's request queue saturated
-/// on a ~1000-node experiment (sequential at ~5-10 s/container = hours); low enough that a typical daemon serves the
-/// burst without saturating either the API socket or the host's file-descriptor budget.
+/// Concurrent in-flight `factory.provision` calls during bring-up — enough to keep Docker's queue busy without
+/// exhausting the host's file-descriptor budget.
 const BRING_UP_PARALLELISM: usize = 16;
 
-/// LND's funding manager has a hardcoded global pending-channel limit of 50 per node (`pendingChansLimit` in
-/// `funding/manager.go`). Opens happen before any mining, so hub nodes accumulate pending channels fast. Mine
-/// after every batch so the peak stays below the limit. See SPEC §10.3.
+/// Mine after every batch of opens so the per-node pending-channel count stays under LND's hardcoded limit. See
+/// SPEC §10.3.
 const OPEN_BATCH_SIZE: usize = 45;
 const OPEN_BATCH_SETTLE_MS: u64 = 5_000;
 
 /// How long to wait for the remote daemon's wallet to catch up to the chain tip before failing an open.
 const OPEN_READY_BUDGET: Duration = Duration::from_secs(120);
 
-/// True while the remote isn't ready yet — its wallet is still syncing to the tip; everything else is terminal.
+/// Transient open rejections worth retrying: the remote's wallet is still syncing, or it's briefly unreachable
+/// (transport/timeout). Everything else is a genuine rejection. See SPEC §10.3.
 fn remote_not_ready(e: &maestro_backend::BackendError) -> bool {
+    use maestro_backend::BackendError;
+    if matches!(e, BackendError::Transport(_) | BackendError::Timeout) {
+        return true;
+    }
     let msg = e.to_string();
     msg.contains("fully synced") || msg.contains("still syncing") || msg.contains("in the process of starting")
 }
 
-/// Open a channel once the remote daemon is ready. While its wallet lags the chain tip it rejects with "wallet is
-/// fully synced", so we wait — re-attempting as we go — until it catches up (common at scale, where every daemon
-/// syncs off one bitcoind). Genuine rejections fall through immediately. See SPEC §10.3.
+/// Open a channel, retrying `remote_not_ready` rejections within `OPEN_READY_BUDGET`; terminal errors fall through.
+/// See SPEC §10.3.
 async fn open_channel_when_ready(
     backend: &crate::backends::DynBackend,
     peer: &str,
@@ -128,9 +130,8 @@ where
     // `topology.channels` is directional (2 records per Lightning channel) — report the Lightning-channel count.
     info!(nodes = topology.nodes.len(), channels = topology.channels.len() / 2, "starting bring-up");
 
-    // Pre-mine the whole funding need before provisioning, while bitcoind is unloaded — running it after the daemons
-    // are up makes `generatetoaddress` contend with their initial-sync storm and time out. Targets sum capacity on
-    // the canonical (lex-smaller-source) side; `topology.channels` is directional. See SPEC §10.3.
+    // Pre-mine the funding need before provisioning, while bitcoind is unloaded (SPEC §10.3). Targets sum capacity
+    // on the canonical (lex-smaller-source) side; `topology.channels` is directional.
     let mut targets: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
     for ch in topology.channels.values() {
         if ch.source < ch.destination {
@@ -150,10 +151,9 @@ where
 
     let mut forwarder_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
-    // Per-node work (provision → register → identifier → subscribe) runs concurrently up to BRING_UP_PARALLELISM;
-    // bookkeeping (alias bind, forwarder spawn) happens in completion order on the consume side. Backends are inserted
-    // into the registry the moment `provision` returns so that a later failure in this future — or cancellation when a
-    // sibling future fails and `buffer_unordered` drops the stream — still leaves a handle for `tear_down` to find.
+    // Per-node provision→register→identifier→subscribe, concurrent up to BRING_UP_PARALLELISM; bookkeeping runs in
+    // completion order below. Register the backend the moment `provision` returns so a later sibling failure still
+    // leaves a handle for `tear_down` (SPEC §10.5).
     let provisions = stream::iter(topology.nodes.iter().map(|(alias, node)| {
         let factory = factory.clone();
         let backends = backends.clone();
@@ -198,10 +198,8 @@ where
         }));
     }
 
-    // Fund every source-of-channel node from settlement, then confirm all funding txs in one mine (below). The
-    // raised bitcoind mempool limits (bitcoind.rs) let the funding txs chain unconfirmed through wallet change, so
-    // we don't mine per-send — that stormed a full-network block sync on every source. Targets and the up-front
-    // pre-mine were computed before provisioning (above). See SPEC §10.3.
+    // Fund every source from settlement (targets + pre-mine computed above), then confirm all txs in one mine — no
+    // per-send mining (the raised mempool limits let them chain unconfirmed). See SPEC §10.3.
     for (alias, target_msat) in &targets {
         let Some(backend) = backends.get(alias) else { continue };
         crate::funding::top_up(alias, &backend, &settlement, *target_msat)
@@ -292,9 +290,8 @@ where
                 ),
             });
         };
-        // Counterparty's initial outbound = capacity - funder's balance. Sourced from the reverse record's `balance`
-        // (= counterparty's outbound) which equals `capacity - ch.balance` by the loader's pair invariant. The
-        // topology must keep the funder side ≥ reserve + commit fee or the open fails (see SPEC §6).
+        // push = counterparty's initial outbound = capacity − funder balance. Funder must keep ≥ reserve + commit
+        // fee, which the topology floors (SPEC §6).
         let push = ch.capacity.saturating_sub(ch.balance);
         let daemon_identifier = open_channel_when_ready(&backend, &destination_public_key, ch.capacity, push)
             .await
