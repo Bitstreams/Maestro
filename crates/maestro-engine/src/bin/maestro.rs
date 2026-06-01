@@ -1,7 +1,9 @@
 //! `maestro` CLI binary.
 //!
-//! Parses an experiment YAML, brings up Docker-based settlement (bitcoind regtest) and node factories (CLN, LND), and
-//! hands control to the engine. Use `--dry-run` to validate the experiment + topology without launching anything.
+//! Subcommands:
+//!   - `conduct` — parse an experiment YAML, bring up Docker-based settlement (bitcoind regtest) and node factories
+//!     (CLN, LND), and hand control to the engine. `--dry-run` validates the experiment + topology without launching.
+//!   - `reprise` — finish belief snapshots a crashed run left unarchived: offline, no Docker. See SPEC §12.2.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -9,7 +11,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use clap::Parser;
+use clap::{Args, Parser, Subcommand};
 use maestro_backend::SettlementBackend;
 use maestro_container::ContainerManager;
 use maestro_engine::actions::lifecycle::NodeFactory;
@@ -28,8 +30,21 @@ const VERSION: &str = env!("MAESTRO_VERSION");
 #[derive(Parser, Debug)]
 #[command(name = "maestro", version = VERSION, about = "Maestro — payment-channel-network experiment orchestrator")]
 struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Bring up the network and run an experiment.
+    Conduct(ConductArgs),
+    /// Finish belief snapshots a crashed run left unarchived (offline; no Docker). See SPEC §12.2.
+    Reprise(RepriseArgs),
+}
+
+#[derive(Args, Debug)]
+struct ConductArgs {
     /// Path to the experiment YAML file.
-    #[arg(short, long)]
     experiment: PathBuf,
 
     /// Maximum total run wall-clock duration. Cancels everything when reached. Examples: 30s, 5m, 1h.
@@ -74,7 +89,13 @@ struct Cli {
     dry_run: bool,
 }
 
-/// Bare experiment names resolve under `experiments/` so users can type `--experiment foo.yaml` from the repo root.
+#[derive(Args, Debug)]
+struct RepriseArgs {
+    /// Run directory to finish — the one holding `events.jsonl` and the snapshot `<task>/` directories.
+    run_dir: PathBuf,
+}
+
+/// Bare experiment names resolve under `experiments/` so users can pass a bare `foo.yaml` from the repo root.
 /// Explicit relative paths (existing as-given) and absolute paths are left untouched. If neither location exists,
 /// returns the input verbatim so the loader can surface the original "not found" error.
 fn resolve_experiment_path(path: &Path) -> PathBuf {
@@ -89,8 +110,7 @@ fn resolve_experiment_path(path: &Path) -> PathBuf {
 }
 
 fn main() -> ExitCode {
-    let mut cli = Cli::parse();
-    cli.experiment = resolve_experiment_path(&cli.experiment);
+    let cli = Cli::parse();
 
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(r) => r,
@@ -100,7 +120,12 @@ fn main() -> ExitCode {
         }
     };
 
-    runtime.block_on(async move { run(cli).await })
+    runtime.block_on(async move {
+        match cli.command {
+            Command::Conduct(args) => conduct(args).await,
+            Command::Reprise(args) => reprise(args).await,
+        }
+    })
 }
 
 /// Install a tracing subscriber that fans out to stdout and `maestro.log` in the per-run dir. Returns the dir so the
@@ -133,15 +158,15 @@ fn init_run_logging(experiment: &maestro_experiment::Experiment, output_root_ove
     run_dir
 }
 
-fn run_dry(cli: &Cli) -> ExitCode {
-    let experiment = match maestro_experiment::Experiment::from_file(cli.experiment.clone()) {
+fn run_dry(args: &ConductArgs) -> ExitCode {
+    let experiment = match maestro_experiment::Experiment::from_file(args.experiment.clone()) {
         Ok(e) => e,
         Err(e) => {
             eprintln!("load experiment failed: {e}");
             return ExitCode::FAILURE;
         }
     };
-    let topology_path = resolve_topology_path(&cli.experiment, &experiment.topology.source);
+    let topology_path = resolve_topology_path(&args.experiment, &experiment.topology.source);
     let topology = match maestro_graph::load_file(&topology_path) {
         Ok(t) => t,
         Err(e) => {
@@ -159,8 +184,10 @@ fn run_dry(cli: &Cli) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-async fn run(cli: Cli) -> ExitCode {
-    let max_duration = match cli.max_duration.as_ref() {
+async fn conduct(mut args: ConductArgs) -> ExitCode {
+    args.experiment = resolve_experiment_path(&args.experiment);
+
+    let max_duration = match args.max_duration.as_ref() {
         None => None,
         Some(s) => match parse_duration(s) {
             Ok(d) => Some(d),
@@ -171,21 +198,21 @@ async fn run(cli: Cli) -> ExitCode {
         },
     };
 
-    if cli.dry_run {
-        return run_dry(&cli);
+    if args.dry_run {
+        return run_dry(&args);
     }
 
     // 0. Load the experiment YAML once up front so we can stamp the run dir against the experiment name and a single
     //    timestamp; the engine reloads it inside `Engine::load`. Tracing is initialized AFTER this so its file appender
     //    points into the same per-run dir as `events.jsonl`.
-    let experiment = match maestro_experiment::Experiment::from_file(&cli.experiment) {
+    let experiment = match maestro_experiment::Experiment::from_file(&args.experiment) {
         Ok(e) => e,
         Err(e) => {
             eprintln!("load experiment failed: {e}");
             return ExitCode::FAILURE;
         }
     };
-    let run_dir = init_run_logging(&experiment, cli.output_root.as_ref());
+    let run_dir = init_run_logging(&experiment, args.output_root.as_ref());
     info!(version = VERSION, "maestro starting");
     println!("run dir: {}", run_dir.display());
 
@@ -200,18 +227,18 @@ async fn run(cli: Cli) -> ExitCode {
 
     // 2. Build host configuration with CLI overrides.
     let mut host_config = HostConfig::default();
-    if let Some(img) = cli.bitcoind_image.clone() {
+    if let Some(img) = args.bitcoind_image.clone() {
         host_config.bitcoind_image = img;
     }
-    if let Some(img) = cli.cln_image.clone() {
+    if let Some(img) = args.cln_image.clone() {
         host_config.cln_image = img;
     }
-    if let Some(img) = cli.lnd_image.clone() {
+    if let Some(img) = args.lnd_image.clone() {
         host_config.lnd_image = img;
     }
 
     // 3. Working directory.
-    let work_root = cli.work_root.clone().unwrap_or_else(|| {
+    let work_root = args.work_root.clone().unwrap_or_else(|| {
         std::env::temp_dir().join(format!(
             "{CONTAINER_NAME_PREFIX}{}",
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -246,7 +273,7 @@ async fn run(cli: Cli) -> ExitCode {
 
     // 6. Run the engine.
     let config = EngineConfig {
-        experiment_path: cli.experiment.clone(),
+        experiment_path: args.experiment.clone(),
         max_duration,
         container: Some(cm.clone()),
         settlement,
@@ -264,11 +291,11 @@ async fn run(cli: Cli) -> ExitCode {
             // Surfaces as a parse error inside connect_peer — loudest failure mode short of panicking on bad topology.
             format!("127.0.0.1:0 (UNRESOLVED alias {alias})")
         }),
-        confirmation_blocks: cli.confirmation_blocks,
+        confirmation_blocks: args.confirmation_blocks,
         events_path_override: Some(run_dir.join("events.jsonl")),
         state: StateConfig::default(),
-        fund_multiplier: cli.fund_multiplier,
-        fund_floor: cli.fund_floor,
+        fund_multiplier: args.fund_multiplier,
+        fund_floor: args.fund_floor,
     };
 
     let engine = match Engine::load(config) {
@@ -307,6 +334,23 @@ async fn run(cli: Cli) -> ExitCode {
         }
         Some(Err(e)) => {
             eprintln!("run failed: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Offline: finish belief snapshots a crashed run left unarchived. No Docker, no engine — just the post-teardown
+/// belief pass + archive over the run dir's orphan `<task>/` directories (§12.2).
+async fn reprise(args: RepriseArgs) -> ExitCode {
+    // A stderr subscriber so the recovery pass's warnings surface; ignore if a global one is already set.
+    let _ = tracing_subscriber::fmt().with_writer(std::io::stderr).try_init();
+    match maestro_engine::beliefs::recover(&args.run_dir).await {
+        Ok(n) => {
+            println!("reprise: finished {n} snapshot(s) under {}", args.run_dir.display());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("reprise failed ({}): {e}", args.run_dir.display());
             ExitCode::FAILURE
         }
     }

@@ -710,6 +710,8 @@ struct Snapshot { target: NodeTarget }
 
 Belief curves and Brier scores are **not** computed here. After teardown — daemons gone, their RAM free — the engine expands each alias-keyed `.{lnd,cln}state` into curves via the implementation's `beliefs_from_state` port and Brier-scores it (§13) against the captured ground truth (`topology.json`), streaming one observer at a time into `<task>/observers/<observer>.json`. Because the state is already alias-keyed, this pass reads only the files on disk — no live engine state. Deferring keeps the capture near-instant and bounds engine memory: the dense `observers × edges` curves never co-reside with the running fleet. Once a task's observers are written, the engine packs its `<task>/` directory into a single gzipped `<task>.tar.gzip` and removes the directory — that archive is the snapshot's final on-disk artifact.
 
+That pass depends on nothing but the on-disk files, so it is replayable offline: if a run ends before the pass runs — or dies partway through it — the captured `<task>/` directories are left unarchived, and `maestro reprise <run-dir>` completes them — the same `compute_dir`, fed by a filesystem scan instead of the in-memory worklist (a surviving `<task>/` directory is an unfinished task; a `<task>.tar.gzip` is a finished one). Only state that never reached disk — a crash mid-capture — is unrecoverable.
+
 ---
 
 ## 8. Backend traits
@@ -851,12 +853,12 @@ Contract:
 
 ## 10. Orchestration
 
-The `maestro` binary parses CLI flags, loads inputs, runs the lifecycle, and exits.
+The `maestro` binary dispatches on a subcommand: `conduct` loads inputs and runs the lifecycle; `reprise` finishes a crashed run's snapshots offline, without Docker (§12.2).
 
 ### 10.1 CLI
 
 ```
-maestro --experiment <path>
+maestro conduct <path>
         [--max-duration <duration>]
         [--output-root <path>]
         [--confirmation-blocks <u32>]      # default 6
@@ -867,6 +869,8 @@ maestro --experiment <path>
         [--cln-image <ref>]
         [--lnd-image <ref>]
         [--dry-run]
+
+maestro reprise <run-dir>                  # finish a crashed run's snapshots (§12.2)
 ```
 
 `--dry-run` validates inputs and exits without launching containers. `--max-duration` cancels the master cancellation token after the given duration; the engine reports `timed_out: true` in its return value.

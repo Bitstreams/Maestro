@@ -163,6 +163,8 @@ For each `snapshot` action, a gzipped tarball `<output-dir>/<task>.tar.gzip` tha
 
 `topology.json` and `state/` are written live at capture (instant, no per-edge compute). `observers/` is filled **after teardown** — the engine expands each `.{lnd,cln}state` into curves and Brier-scores it then, streaming one observer at a time so memory stays bounded (SPEC §12.2). Once `observers/` is written, the whole `<task>/` directory is packed into `<task>.tar.gzip` and the directory is removed. All files share `task` and `timestamp` headers from the same `Instant`.
 
+That post-teardown pass runs once, after the whole experiment — so a crash at any point leaves every snapshot captured so far as a bare `<task>/` directory (no `<task>.tar.gzip` beside it). Finish them offline — no Docker, no re-run — with `maestro reprise <run-dir>`, which runs that same pass over every such orphan in the run directory.
+
 ### 3.0 Reading the archive
 
 Unpack first, then read any file:
