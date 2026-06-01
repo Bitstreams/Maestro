@@ -69,11 +69,33 @@ struct McHistory {
     fail_time: Option<String>,
 }
 
-pub(crate) async fn compose(
-    http: &HttpClient,
-    network: &Network,
-    aliases: &AliasMap,
-) -> Result<ChannelBeliefs, BackendError> {
+/// Raw belief state for one LND observer: graph + Mission Control history + bimodal params at `captured_at` (unix
+/// seconds). Serialized to `<observer>.lndstate`. See SPEC §8.2.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct LndState {
+    pub edges: Vec<LndEdge>,
+    pub mc: Vec<LndMcPair>,
+    pub params: BimodalParams,
+    pub captured_at: u64,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct LndEdge {
+    /// Total channel capacity in satoshis, as LND reports it.
+    pub capacity: String,
+    pub node1_pub: String,
+    pub node2_pub: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct LndMcPair {
+    pub node_from: String,
+    pub node_to: String,
+    pub history: PairHistory,
+}
+
+/// Fetch raw state (the three RPCs) — no curve compute. See SPEC §8.2.
+pub async fn snapshot_state(http: &HttpClient) -> Result<LndState, BackendError> {
     let graph: GraphResponse = http.call(Method::GET, "/v1/graph", None).await.map_err(LndError::Http)?;
     let mc: MissionControlResponse = http.call(Method::GET, "/v2/router/mc", None).await.map_err(LndError::Http)?;
     let params = match http.call::<Value>(Method::GET, "/v2/router/mccfg", None).await {
@@ -83,9 +105,24 @@ pub(crate) async fn compose(
             BimodalParams::default()
         }
     };
+    let edges = graph
+        .edges
+        .into_iter()
+        .map(|e| LndEdge { capacity: e.capacity, node1_pub: e.node1_pub, node2_pub: e.node2_pub })
+        .collect();
+    let mc = mc
+        .pairs
+        .into_iter()
+        .map(|p| LndMcPair { node_from: p.node_from, node_to: p.node_to, history: parse_history(&p.history) })
+        .collect();
+    let captured_at = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    Ok(LndState { edges, mc, params, captured_at })
+}
 
+/// Expand a captured [`LndState`] into per-edge curves. Pure; runs post-teardown. See SPEC §8.2.
+pub fn beliefs_from_state(state: &LndState, network: &Network, aliases: &AliasMap) -> ChannelBeliefs {
     let history_by_pair: HashMap<(String, String), PairHistory> =
-        mc.pairs.into_iter().map(|p| ((p.node_from.clone(), p.node_to.clone()), parse_history(&p.history))).collect();
+        state.mc.iter().map(|p| ((p.node_from.clone(), p.node_to.clone()), p.history)).collect();
 
     let by_endpoints: HashMap<(String, String), (String, u64)> = network
         .channels
@@ -93,15 +130,11 @@ pub(crate) async fn compose(
         .map(|c| ((c.source.clone(), c.destination.clone()), (c.identifier.clone(), c.capacity)))
         .collect();
 
-    let now_seconds = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-
-    // Each graph edge contributes TWO directed beliefs (one per direction). Capacity is shared; MC history is
-    // looked up per directed (from, to) pair.
-    let mut beliefs: ChannelBeliefs = HashMap::with_capacity(graph.edges.len() * 2);
-    for edge in graph.edges {
-        let capacity_msat = match edge.capacity.parse::<u64>().map(|sat| sat.saturating_mul(1000)) {
-            Ok(v) => v,
-            Err(_) => continue,
+    // Two directed beliefs per edge; capacity shared, MC history per (from, to) pair.
+    let mut beliefs: ChannelBeliefs = HashMap::with_capacity(state.edges.len() * 2);
+    for edge in &state.edges {
+        let Ok(capacity_msat) = edge.capacity.parse::<u64>().map(|sat| sat.saturating_mul(1000)) else {
+            continue;
         };
         for (from_pk, to_pk) in [(&edge.node1_pub, &edge.node2_pub), (&edge.node2_pub, &edge.node1_pub)] {
             let Some(source_alias) = aliases.alias_of(from_pk) else {
@@ -118,13 +151,22 @@ pub(crate) async fn compose(
                 .into_iter()
                 .map(|amount| ProbabilitySample {
                     amount,
-                    probability: direct_probability(history, amount, capacity_msat, now_seconds, params),
+                    probability: direct_probability(history, amount, capacity_msat, state.captured_at, state.params),
                 })
                 .collect();
             beliefs.insert(channel_identifier, probabilities);
         }
     }
-    Ok(beliefs)
+    beliefs
+}
+
+pub(crate) async fn compose(
+    http: &HttpClient,
+    network: &Network,
+    aliases: &AliasMap,
+) -> Result<ChannelBeliefs, BackendError> {
+    let state = snapshot_state(http).await?;
+    Ok(beliefs_from_state(&state, network, aliases))
 }
 
 fn parse_history(h: &McHistory) -> PairHistory {

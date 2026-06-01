@@ -6,7 +6,7 @@
 //!
 //! Constants match LND defaults: scale = 300,000 sat, decay time = 7 days.
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct BimodalParams {
     /// Scale of the bimodal density (msat). Controls how quickly the density's "ends" decay into the channel.
     pub scale_msat: u64,
@@ -23,7 +23,7 @@ impl Default for BimodalParams {
 
 /// One node-pair's Mission Control history. `None` indicates "no observation"; the daemon may serialize
 /// zero amounts/times for never-observed pairs (handled at the parsing layer in `snapshot.rs`).
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
 pub struct PairHistory {
     pub success_amount: Option<u64>,
     pub success_time: Option<u64>,

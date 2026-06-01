@@ -703,12 +703,10 @@ struct Snapshot { target: NodeTarget }
 
 1. Read-lock `Network`; clone it.
 2. For each registered backend, overlay `backend.local_channel_balances()` onto the clone (authoritative balances at capture time). `balance > capacity` is clamped to `capacity` with a warning.
-3. For each observer alias, `backend.snapshot(&network, &aliases)` → `ChannelBeliefs`.
-4. Compute Brier scores per `(observer, edge)` (§13).
-5. Bundle `topology.json`, `beliefs.json`, `brier.json` (at the tarball's top level) into a gzipped tarball at `<output-dir>/<task>.tar.gz`.
-6. Emit `GraphSnapshot { task, path }` where `path` is the archive filename.
+3. For each observer alias, `backend.snapshot_state()` → `RawBeliefState` (the daemon's raw learned model — no per-edge compute). Backends that error are logged and skipped.
+4. Write `<output-dir>/<task>/topology.json` + `<task>/state/<observer>.{lnd,cln}state`, then emit `GraphSnapshot { task, path }` where `path` is the `<task>` dir.
 
-The three files share a `task` and `timestamp` header (seconds since experiment start).
+Belief curves and Brier scores are **not** computed here. After teardown — daemons gone, their RAM free — the engine expands each `.{lnd,cln}state` into curves via the backend's own port (§8.2) and Brier-scores it (§13) against the captured ground truth, streaming one observer at a time into `<task>/observers/<observer>.json`. Deferring keeps the capture near-instant and bounds engine memory: the dense `observers × edges` curves never co-reside with the running fleet.
 
 ---
 
@@ -774,6 +772,7 @@ trait NodeBackend: Send + Sync {
         -> Result<Vec<(String, u64)>, BackendError>;
     async fn snapshot(&self, network: &Network, aliases: &AliasMap)
         -> Result<ChannelBeliefs, BackendError>;
+    async fn snapshot_state(&self) -> Result<RawBeliefState, BackendError>;
 }
 ```
 
@@ -785,6 +784,7 @@ Contract:
 - `reconcile` re-emits `BalanceSet` for every channel known to the backend. Called by the engine to recover from broadcast-channel lag (§11.4).
 - `local_channel_balances` returns daemon-keyed pairs; the engine translates through `AliasMap`.
 - `snapshot` returns per-channel curves on the shared `linear_sweep(capacity, SAMPLE_COUNT)` grid (§13.1).
+- `snapshot_state` returns the observer's raw learned routing model (LND Mission Control, CLN askrene bounds) plus the graph it computes against, JSON-serialized and tagged by implementation (`RawBeliefState`). `snapshot`'s curves are a pure function of this state — it is the compact generator they expand from, captured without per-edge compute. A default impl errors; non-belief backends are logged and skipped.
 - All channel arguments passed to the backend are daemon-side identifiers, never aliases.
 
 ### 8.3 BackendError
@@ -997,17 +997,19 @@ There is one `events.jsonl` per run. No per-kind split. No alternative output fo
 
 Records are produced by a single writer task fed by an mpsc channel from the writer pump. The writer flushes on shutdown after all senders are dropped.
 
-### 12.2 Snapshot archive
+### 12.2 Snapshot directory
 
-For each `Snapshot` action, one gzipped tarball at `<output-dir>/<task>.tar.gz` containing three JSON files at the top level:
+For each `Snapshot` action, a directory `<output-dir>/<task>/`. The capture is written live (instant, no compute); the per-observer belief files are filled by the post-teardown pass (§7.11).
 
-| Entry | Content |
-|---|---|
-| `topology.json` | `{ task, timestamp, topology: Network }` — ground truth with overlaid authoritative balances |
-| `beliefs.json` | `{ task, timestamp, beliefs: { <observer>: ChannelBeliefs } }` |
-| `brier.json` | `{ task, timestamp, brier: { <observer>: { <channel>: { brier, distance, kind } } } }` |
+| Path | When | Content |
+|---|---|---|
+| `topology.json` | live | `{ task, timestamp, topology: Network }` — ground truth with overlaid authoritative balances |
+| `state/<observer>.{lnd,cln}state` | live | The observer's raw `RawBeliefState` JSON — LND Mission Control + graph + bimodal params, or CLN `listchannels` + askrene bounds (§8.2). The compact generator of the curves. |
+| `observers/<observer>.json` | post-teardown | `{ task, timestamp, observer, beliefs: ChannelBeliefs, brier: { <channel>: { brier, distance, kind } } }` |
 
-All three share the same `task` and `timestamp` header. `events.jsonl` carries a `graph_snapshot { task, path }` record where `path` is `<task>.tar.gz` (relative to the output directory) so the timeline aligns. Consumption guide in [ANALYSIS.md §3](ANALYSIS.md#3-snapshot-archive).
+The `.{lnd,cln}state` files are retained: the analysis layer can re-derive the curves with the same ports (`maestro_lnd::beliefs_from_state` / `maestro_cln::beliefs_from_state`). All files in a `<task>/` share its `task` and `timestamp` header.
+
+`events.jsonl` carries a `graph_snapshot { task, path }` record where `path` is the `<task>` directory (relative to the output directory) so the timeline aligns. Consumption guide in [ANALYSIS.md §3](ANALYSIS.md#3-snapshot-directory).
 
 ### 12.3 `maestro.log`
 

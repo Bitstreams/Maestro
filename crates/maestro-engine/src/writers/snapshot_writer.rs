@@ -1,15 +1,13 @@
-//! Snapshot artifact writer. See SPEC §12.2 and ANALYSIS §3 for the on-disk shape, naming, and
-//! consumption guide. This module just builds the in-memory JSON for each entry and emits the
-//! gzipped tarball.
+//! Snapshot artifact writer. Per task it writes a `<task>/` directory: `topology.json` + `state/<observer>.{lnd,cln}state`
+//! live (instant, no compute), then `observers/<observer>.json` post-teardown. See SPEC §12.2 and ANALYSIS §3.
 
-use flate2::Compression;
-use flate2::write::GzEncoder;
-use maestro_backend::ChannelBeliefs;
-use maestro_types::Network;
+use maestro_backend::{ChannelBeliefs, RawBeliefState};
+use maestro_types::{Implementation, Network};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Instant;
 
 #[derive(Debug)]
@@ -18,15 +16,13 @@ pub struct SnapshotWriter {
     dir: PathBuf,
     /// Anchors `timestamp` to the same `t = 0` reference as `events.jsonl`.
     t0: Instant,
+    /// Task dirs captured live, awaiting the post-teardown belief pass (§12.2).
+    pending: Mutex<Vec<PathBuf>>,
 }
 
-/// One Brier score and one hop-distance for a (observer, edge) pair. `distance` is `None` when the edge's
-/// endpoints are unreachable from the observer in the ground-truth graph, or when the edge exists only in the
-/// observer's beliefs (phantom — endpoints not recoverable from `ChannelBeliefs`).
-///
-/// `kind` disaggregates the score by source: `matched` measures belief quality, `unknown` measures gossip
-/// coverage (under the P = 0 convention its Brier is ~`balance/capacity`, regardless of inference quality).
-/// Mixing the two in one average conflates them — filter by `kind` downstream.
+/// One Brier score and one hop-distance for a (observer, edge) pair. `distance` is `None` when the edge's endpoints
+/// are unreachable from the observer, or when the edge is a phantom. `kind` disaggregates the score by source. See
+/// SPEC §13.2.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct EdgeBrier {
     pub brier: f64,
@@ -34,25 +30,19 @@ pub struct EdgeBrier {
     pub kind: EdgeBrierKind,
 }
 
-/// Which cell of the four-case Brier table produced this entry. See `brier_for_edge` for the formula per case.
+/// Which cell of the four-case Brier table produced this entry. See `brier_for_edge`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EdgeBrierKind {
-    /// Observer returned a belief AND the edge exists in the ground truth. The Brier measures `(P, outcome)` agreement
-    /// — the most direct signal of belief quality.
+    /// Belief AND edge in ground truth — the most direct belief-quality signal.
     Matched,
-    /// Observer returned a belief for an edge that doesn't exist in the ground truth. Outcome is 0 everywhere; the
-    /// Brier reduces to the mean of `P²` on the observer's curve.
+    /// Belief for an edge not in ground truth — `outcome = 0`, Brier is the mean of `P²`.
     Phantom,
-    /// Edge exists in the ground truth but observer has no belief about it (its gossip hasn't reached this observer or
-    /// the daemon's snapshot returned no curve for it). Under the P=0 convention, Brier ≈ `balance/capacity` — so
-    /// this cell is dominated by ground-truth balance, not by belief quality.
+    /// Edge in ground truth but no belief — under `P = 0`, Brier ≈ `balance/capacity` (gossip coverage, not quality).
     Unknown,
 }
 
-/// Per-observer Brier table. Outer key is observer alias; inner key is channel identifier. Self-channels
-/// (the observer is an endpoint) are omitted entirely. Type alias so callers can build the map without
-/// re-stating its shape.
+/// Per-observer Brier table. Outer key observer alias, inner key channel identifier.
 pub type BrierByObserver = HashMap<String, HashMap<String, EdgeBrier>>;
 
 #[derive(Serialize)]
@@ -63,170 +53,165 @@ struct TopologyFile<'a> {
 }
 
 #[derive(Serialize)]
-struct BeliefsFile<'a> {
+struct ObserverFile<'a> {
     task: &'a str,
     timestamp: f64,
-    beliefs: HashMap<String, ChannelBeliefs>,
+    observer: &'a str,
+    beliefs: &'a ChannelBeliefs,
+    brier: &'a HashMap<String, EdgeBrier>,
 }
 
-#[derive(Serialize)]
-struct BrierFile<'a> {
-    task: &'a str,
-    timestamp: f64,
-    brier: BrierByObserver,
+fn state_extension(implementation: Implementation) -> &'static str {
+    match implementation {
+        Implementation::Lnd => "lndstate",
+        Implementation::Cln => "clnstate",
+    }
 }
 
 impl SnapshotWriter {
-    /// Ensures the output directory exists. `t0` should be the same instant `events.jsonl` was anchored to
-    /// so snapshot timestamps align with event timestamps.
+    /// Ensures the output directory exists. `t0` should match the instant `events.jsonl` was anchored to.
     pub fn new(output_dir: &Path, t0: Instant) -> io::Result<Self> {
         std::fs::create_dir_all(output_dir)?;
-        Ok(Self { dir: output_dir.to_path_buf(), t0 })
+        Ok(Self { dir: output_dir.to_path_buf(), t0, pending: Mutex::new(Vec::new()) })
     }
 
-    /// Write `<output-dir>/<task>.tar.gz`. Returns the archive filename. See ANALYSIS §3.
-    pub async fn write(
+    /// Write `<task>/topology.json` + `<task>/state/<observer>.{lnd,cln}state` and record the dir for the
+    /// post-teardown belief pass. Returns the relative dir name (the `GraphSnapshot` pointer). See SPEC §12.2.
+    pub async fn write_capture(
         &self,
         task: &str,
         topology: &Network,
-        beliefs: HashMap<String, ChannelBeliefs>,
-        brier: BrierByObserver,
+        states: Vec<(String, RawBeliefState)>,
     ) -> io::Result<String> {
         let timestamp = self.t0.elapsed().as_secs_f64();
         let topology_json =
             serde_json::to_vec_pretty(&TopologyFile { task, timestamp, topology }).map_err(io::Error::other)?;
-        let beliefs_json =
-            serde_json::to_vec_pretty(&BeliefsFile { task, timestamp, beliefs }).map_err(io::Error::other)?;
-        let brier_json = serde_json::to_vec_pretty(&BrierFile { task, timestamp, brier }).map_err(io::Error::other)?;
+        let files: Vec<(String, Vec<u8>)> = states
+            .into_iter()
+            .map(|(observer, s)| (format!("{observer}.{}", state_extension(s.implementation)), s.json.into_bytes()))
+            .collect();
 
-        // Sync tar+gzip — offload to the blocking pool. `beliefs.json` grows as
-        // `observers × channels × samples`, so at scale this can stall the async runtime if run inline.
-        let archive_name = format!("{task}.tar.gz");
-        let archive_path = self.dir.join(&archive_name);
+        let task_dir = self.dir.join(task);
+        let write_dir = task_dir.clone();
         tokio::task::spawn_blocking(move || -> io::Result<()> {
-            let file = std::fs::File::create(&archive_path)?;
-            let encoder = GzEncoder::new(file, Compression::default());
-            let mut tar = tar::Builder::new(encoder);
-            for (filename, body) in
-                [("topology.json", topology_json), ("beliefs.json", beliefs_json), ("brier.json", brier_json)]
-            {
-                let mut header = tar::Header::new_gnu();
-                header.set_size(body.len() as u64);
-                header.set_mode(0o644);
-                header.set_mtime(0);
-                header.set_cksum();
-                tar.append_data(&mut header, filename, body.as_slice())?;
+            let state_dir = write_dir.join("state");
+            std::fs::create_dir_all(&state_dir)?;
+            std::fs::write(write_dir.join("topology.json"), &topology_json)?;
+            for (filename, body) in files {
+                std::fs::write(state_dir.join(filename), body)?;
             }
-            tar.into_inner()?.finish()?;
             Ok(())
         })
         .await
-        .map_err(|e| io::Error::other(format!("snapshot tar+gzip join: {e}")))??;
+        .map_err(|e| io::Error::other(format!("snapshot capture write join: {e}")))??;
 
-        Ok(archive_name)
+        self.pending.lock().expect("pending lock poisoned").push(task_dir);
+        Ok(task.to_string())
+    }
+
+    /// Drain the task dirs captured since the last call — the post-teardown pass's worklist.
+    pub fn pending_captures(&self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.pending.lock().expect("pending lock poisoned"))
+    }
+
+    /// Write `<task_dir>/observers/<observer>.json` (beliefs + Brier). Called post-teardown, one observer at a time.
+    pub async fn write_observer(
+        &self,
+        task_dir: &Path,
+        observer: &str,
+        timestamp: f64,
+        beliefs: &ChannelBeliefs,
+        brier: &HashMap<String, EdgeBrier>,
+    ) -> io::Result<()> {
+        let task = task_dir.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+        let body = serde_json::to_vec_pretty(&ObserverFile { task, timestamp, observer, beliefs, brier })
+            .map_err(io::Error::other)?;
+        let observers_dir = task_dir.join("observers");
+        let path = observers_dir.join(format!("{observer}.json"));
+        tokio::task::spawn_blocking(move || -> io::Result<()> {
+            std::fs::create_dir_all(&observers_dir)?;
+            std::fs::write(path, body)?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| io::Error::other(format!("snapshot observer write join: {e}")))??;
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{list_snapshot_archive_entries, read_snapshot_archive_entry};
-    use maestro_backend::{ChannelBeliefs, ProbabilitySample};
-    use maestro_types::Network;
+    use maestro_backend::ProbabilitySample;
     use tempfile::tempdir;
 
     fn empty_network() -> Network {
         Network::new()
     }
 
-    fn dummy_beliefs() -> ChannelBeliefs {
-        let mut m = ChannelBeliefs::new();
-        m.insert("ab_f".into(), vec![ProbabilitySample { amount: 1, probability: 1.0 }]);
-        m
+    fn raw(implementation: Implementation, json: &str) -> RawBeliefState {
+        RawBeliefState { implementation, json: json.into() }
     }
 
-    fn parse_entry(archive: &Path, name: &str) -> serde_json::Value {
-        let bytes = read_snapshot_archive_entry(archive, name);
-        serde_json::from_slice(&bytes).expect("entry must parse as JSON")
+    fn read(path: &Path) -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(path).unwrap()).expect("entry must parse as JSON")
     }
 
     #[tokio::test]
-    async fn writes_tar_gz_archive_with_three_json_entries() {
+    async fn write_capture_lays_out_topology_and_state_files() {
         let dir = tempdir().unwrap();
         let writer = SnapshotWriter::new(dir.path(), Instant::now()).unwrap();
-        let mut observed = HashMap::new();
-        observed.insert("alice".into(), dummy_beliefs());
-        let archive_name = writer.write("snap1", &empty_network(), observed, BrierByObserver::new()).await.unwrap();
-        assert_eq!(archive_name, "snap1.tar.gz");
-        let archive_path = dir.path().join(&archive_name);
-        assert!(archive_path.is_file(), "archive must exist at {archive_path:?}");
+        let states = vec![
+            (
+                "alice".into(),
+                raw(
+                    Implementation::Lnd,
+                    "{\"edges\":[],\"mc\":[],\"params\":{\"scale_msat\":1,\"decay_time_seconds\":1},\"captured_at\":0}",
+                ),
+            ),
+            ("bob".into(), raw(Implementation::Cln, "{\"edges\":[],\"bounds\":{}}")),
+        ];
+        let rel = writer.write_capture("snap1", &empty_network(), states).await.unwrap();
+        assert_eq!(rel, "snap1");
 
-        // Archive contains exactly the three JSON files at the top level (the .tar.gz already
-        // carries the task name so there's no redundant inner directory).
-        let entries = list_snapshot_archive_entries(&archive_path);
-        let mut sorted = entries.clone();
-        sorted.sort();
-        assert_eq!(sorted, vec!["beliefs.json", "brier.json", "topology.json"]);
-
-        let topology = parse_entry(&archive_path, "topology.json");
-        assert_eq!(topology["task"], "snap1");
-        assert!(topology["topology"].is_object());
-        let beliefs = parse_entry(&archive_path, "beliefs.json");
-        assert!(beliefs["beliefs"]["alice"]["ab_f"].is_array());
-        let brier = parse_entry(&archive_path, "brier.json");
-        assert!(brier["brier"].is_object());
+        let task_dir = dir.path().join("snap1");
+        assert!(task_dir.join("topology.json").is_file());
+        assert!(task_dir.join("state/alice.lndstate").is_file());
+        assert!(task_dir.join("state/bob.clnstate").is_file());
+        assert_eq!(read(&task_dir.join("topology.json"))["task"], "snap1");
+        // The capture is recorded for the post-teardown pass, then drained.
+        assert_eq!(writer.pending_captures(), vec![task_dir]);
+        assert!(writer.pending_captures().is_empty(), "second drain is empty");
     }
 
     #[tokio::test]
-    async fn second_write_for_same_task_overwrites() {
-        // Snapshot actions are one-shot and names unique, but defend against accidental re-use.
+    async fn write_observer_writes_per_observer_belief_file() {
         let dir = tempdir().unwrap();
         let writer = SnapshotWriter::new(dir.path(), Instant::now()).unwrap();
-        writer.write("snap1", &empty_network(), HashMap::new(), BrierByObserver::new()).await.unwrap();
-        writer.write("snap1", &empty_network(), HashMap::new(), BrierByObserver::new()).await.unwrap();
-        let archive_path = dir.path().join("snap1.tar.gz");
-        assert!(archive_path.is_file());
-        // Re-listing the entries on the rewritten archive succeeds — overwrite produced a complete archive,
-        // not a partial/corrupt one.
-        let entries = list_snapshot_archive_entries(&archive_path);
-        assert_eq!(entries.len(), 3, "rewritten archive must still contain all three entries");
+        let task_dir = dir.path().join("snap1");
+        std::fs::create_dir_all(&task_dir).unwrap();
+        let mut beliefs = ChannelBeliefs::new();
+        beliefs.insert("ab_f".into(), vec![ProbabilitySample { amount: 1, probability: 1.0 }]);
+        let mut brier = HashMap::new();
+        brier.insert("ab_f".into(), EdgeBrier { brier: 0.25, distance: Some(1), kind: EdgeBrierKind::Matched });
+
+        writer.write_observer(&task_dir, "alice", 1.5, &beliefs, &brier).await.unwrap();
+
+        let parsed = read(&task_dir.join("observers/alice.json"));
+        assert_eq!(parsed["observer"], "alice");
+        assert_eq!(parsed["timestamp"].as_f64(), Some(1.5));
+        assert!(parsed["beliefs"]["ab_f"].is_array());
+        assert_eq!(parsed["brier"]["ab_f"]["brier"].as_f64(), Some(0.25));
+        assert_eq!(parsed["brier"]["ab_f"]["kind"].as_str(), Some("matched"));
     }
 
     #[tokio::test]
-    async fn timestamp_shared_across_files() {
-        let t0 = Instant::now();
+    async fn capture_timestamp_is_nonzero_after_elapsed() {
         let dir = tempdir().unwrap();
-        let writer = SnapshotWriter::new(dir.path(), t0).unwrap();
+        let writer = SnapshotWriter::new(dir.path(), Instant::now()).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        writer.write("snap1", &empty_network(), HashMap::new(), BrierByObserver::new()).await.unwrap();
-        let archive_path = dir.path().join("snap1.tar.gz");
-        let read_ts = |name: &str| -> f64 { parse_entry(&archive_path, name)["timestamp"].as_f64().unwrap() };
-        let ts_top = read_ts("topology.json");
-        let ts_bel = read_ts("beliefs.json");
-        let ts_bri = read_ts("brier.json");
-        assert!(ts_top >= 0.05, "expected ≥ 0.05s elapsed, got {ts_top}");
-        // All three files share the single captured timestamp.
-        assert_eq!(ts_top, ts_bel);
-        assert_eq!(ts_top, ts_bri);
-    }
-
-    #[tokio::test]
-    async fn brier_serializes_with_expected_shape() {
-        let dir = tempdir().unwrap();
-        let writer = SnapshotWriter::new(dir.path(), Instant::now()).unwrap();
-        let mut brier = BrierByObserver::new();
-        let mut alice_rows = HashMap::new();
-        alice_rows.insert("ab_f".into(), EdgeBrier { brier: 0.25, distance: Some(1), kind: EdgeBrierKind::Matched });
-        alice_rows.insert("phantom".into(), EdgeBrier { brier: 0.81, distance: None, kind: EdgeBrierKind::Phantom });
-        brier.insert("alice".into(), alice_rows);
-        writer.write("snap1", &empty_network(), HashMap::new(), brier).await.unwrap();
-        let archive_path = dir.path().join("snap1.tar.gz");
-        let parsed = parse_entry(&archive_path, "brier.json");
-        assert_eq!(parsed["brier"]["alice"]["ab_f"]["brier"].as_f64(), Some(0.25));
-        assert_eq!(parsed["brier"]["alice"]["ab_f"]["distance"].as_u64(), Some(1));
-        assert_eq!(parsed["brier"]["alice"]["ab_f"]["kind"].as_str(), Some("matched"));
-        assert_eq!(parsed["brier"]["alice"]["phantom"]["brier"].as_f64(), Some(0.81));
-        assert!(parsed["brier"]["alice"]["phantom"]["distance"].is_null());
-        assert_eq!(parsed["brier"]["alice"]["phantom"]["kind"].as_str(), Some("phantom"));
+        writer.write_capture("snap1", &empty_network(), vec![]).await.unwrap();
+        let ts = read(&dir.path().join("snap1/topology.json"))["timestamp"].as_f64().unwrap();
+        assert!(ts >= 0.05, "expected ≥ 0.05s elapsed, got {ts}");
     }
 }

@@ -2,6 +2,7 @@
 
 pub mod actions;
 pub mod backends;
+pub mod beliefs;
 pub mod engine;
 pub mod funding;
 pub mod graph_distance;

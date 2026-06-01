@@ -28,25 +28,53 @@ struct ListChannelsResponse {
     channels: Vec<ListChannelsEntry>,
 }
 
-/// Compose per-edge probability curves for one CLN observer's view.
-pub(crate) async fn compose(
-    http: &HttpClient,
-    network: &Network,
-    aliases: &AliasMap,
-) -> Result<ChannelBeliefs, BackendError> {
-    let edges: ListChannelsResponse = http.call("listchannels", json!({})).await.map_err(ClnError::Http)?;
+/// Raw belief state for one CLN observer: `listchannels` edges + askrene `auto`-layer bounds. Serialized to
+/// `<observer>.clnstate`. See SPEC §8.2.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct ClnState {
+    pub edges: Vec<ClnEdge>,
+    /// askrene `auto`-layer bounds, keyed `"{scid}/{direction}"` → `(floor, ceiling)` msat; absent → `[0, capacity]` prior.
+    pub bounds: HashMap<String, (u64, u64)>,
+}
 
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct ClnEdge {
+    pub short_channel_id: String,
+    pub direction: u8,
+    pub source: String,
+    pub destination: String,
+    pub amount_msat: Option<u64>,
+}
+
+/// Fetch raw state (`listchannels` + the `auto` layer) — no curve compute. See SPEC §8.2.
+pub async fn snapshot_state(http: &HttpClient) -> Result<ClnState, BackendError> {
+    let edges: ListChannelsResponse = http.call("listchannels", json!({})).await.map_err(ClnError::Http)?;
     // askrene-listlayers may not exist on older CLN. Treat any RPC error as "no learned bounds".
     let bounds = match http.call::<Value>("askrene-listlayers", json!({"layer": "auto"})).await {
         Ok(v) => parse_auto_layer(&v),
         Err(_) => HashMap::new(),
     };
+    let edges = edges
+        .channels
+        .into_iter()
+        .map(|e| ClnEdge {
+            short_channel_id: e.short_channel_id,
+            direction: e.direction,
+            source: e.source,
+            destination: e.destination,
+            amount_msat: e.amount_msat,
+        })
+        .collect();
+    Ok(ClnState { edges, bounds })
+}
 
+/// Expand a captured [`ClnState`] into per-edge curves. Pure; runs post-teardown. See SPEC §8.2.
+pub fn beliefs_from_state(state: &ClnState, network: &Network, aliases: &AliasMap) -> ChannelBeliefs {
     let by_endpoints: HashMap<(String, String), String> =
         network.channels.values().map(|c| ((c.source.clone(), c.destination.clone()), c.identifier.clone())).collect();
 
-    let mut beliefs: ChannelBeliefs = HashMap::with_capacity(edges.channels.len());
-    for edge in edges.channels {
+    let mut beliefs: ChannelBeliefs = HashMap::with_capacity(state.edges.len());
+    for edge in &state.edges {
         let Some(capacity) = edge.amount_msat else {
             continue;
         };
@@ -59,15 +87,27 @@ pub(crate) async fn compose(
         let Some(channel_identifier) = by_endpoints.get(&(source_alias, destination_alias)).cloned() else {
             continue;
         };
-        let (floor, ceiling) =
-            bounds.get(&format!("{}/{}", edge.short_channel_id, edge.direction)).copied().unwrap_or((0, capacity));
+        let (floor, ceiling) = state
+            .bounds
+            .get(&format!("{}/{}", edge.short_channel_id, edge.direction))
+            .copied()
+            .unwrap_or((0, capacity));
         let probabilities = linear_sweep(capacity, SAMPLE_COUNT)
             .into_iter()
             .map(|amount| ProbabilitySample { amount, probability: askrene_p_success(floor, ceiling, amount) })
             .collect();
         beliefs.insert(channel_identifier, probabilities);
     }
-    Ok(beliefs)
+    beliefs
+}
+
+pub(crate) async fn compose(
+    http: &HttpClient,
+    network: &Network,
+    aliases: &AliasMap,
+) -> Result<ChannelBeliefs, BackendError> {
+    let state = snapshot_state(http).await?;
+    Ok(beliefs_from_state(&state, network, aliases))
 }
 
 /// `P(success | amount)` under askrene's uniform-prior model over `[floor, ceiling]`.

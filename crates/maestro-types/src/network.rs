@@ -27,8 +27,8 @@ pub enum StopMode {
     Crash,
 }
 
-/// `identifier` is `#[serde(skip)]`; on round-trip it's empty until restored from the map key. `metadata` is
-/// `#[serde(flatten)]` so user keys sit alongside the built-in fields.
+/// `identifier` is `#[serde(skip)]` (redundant with the map key); `Network`'s deserializer restores it from the key.
+/// `metadata` is `#[serde(flatten)]` so user keys sit alongside the built-in fields.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Node {
     #[serde(skip)]
@@ -70,9 +70,39 @@ pub struct Channel {
     pub metadata: HashMap<String, String>,
 }
 
+/// Restores each value's `identifier` from its map key on deserialize — the field is `#[serde(skip)]`, so it's
+/// re-filled on read to uphold the §4.2 / §4.4 "identifier equals the key" invariant.
+trait KeyedById {
+    fn set_identifier(&mut self, id: String);
+}
+impl KeyedById for Node {
+    fn set_identifier(&mut self, id: String) {
+        self.identifier = id;
+    }
+}
+impl KeyedById for Channel {
+    fn set_identifier(&mut self, id: String) {
+        self.identifier = id;
+    }
+}
+
+fn deserialize_keyed_by_id<'de, D, V>(deserializer: D) -> Result<HashMap<String, V>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    V: Deserialize<'de> + KeyedById,
+{
+    let mut map = HashMap::<String, V>::deserialize(deserializer)?;
+    for (key, value) in map.iter_mut() {
+        value.set_identifier(key.clone());
+    }
+    Ok(map)
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Network {
+    #[serde(deserialize_with = "deserialize_keyed_by_id")]
     pub nodes: HashMap<String, Node>,
+    #[serde(deserialize_with = "deserialize_keyed_by_id")]
     pub channels: HashMap<String, Channel>,
 }
 
@@ -375,6 +405,22 @@ mod tests {
         assert!(!obj.contains_key("metadata"));
         assert_eq!(obj.get("zone").unwrap(), "core");
         assert!(obj.get("policy").unwrap().is_object(), "policy still nested");
+    }
+
+    #[test]
+    fn identifiers_are_restored_from_keys_on_deserialize() {
+        let json = serde_json::to_string(&populated()).unwrap();
+        // Serialized form omits the redundant identifier field...
+        assert!(!json.contains("\"identifier\""));
+        // ...but deserialization re-fills each from its map key (§4.2 / §4.4).
+        let restored: Network = serde_json::from_str(&json).unwrap();
+        assert!(!restored.nodes.is_empty() && !restored.channels.is_empty(), "fixture has nodes and channels");
+        for (key, node) in &restored.nodes {
+            assert_eq!(&node.identifier, key, "node identifier restored from key");
+        }
+        for (key, channel) in &restored.channels {
+            assert_eq!(&channel.identifier, key, "channel identifier restored from key");
+        }
     }
 
     #[test]

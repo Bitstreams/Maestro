@@ -5,7 +5,7 @@ pub use alias::{AliasError, AliasMap};
 
 use async_trait::async_trait;
 use futures::stream::BoxStream;
-use maestro_types::{Close, Network, NetworkEvent, StopMode};
+use maestro_types::{Close, Implementation, Network, NetworkEvent, StopMode};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use thiserror::Error;
@@ -21,6 +21,13 @@ pub struct ProbabilitySample {
 /// One observer's view: per-channel probability curves keyed by the same alias used in `Network.channels`, so the
 /// analysis layer joins directly.
 pub type ChannelBeliefs = HashMap<String, Vec<ProbabilitySample>>;
+
+/// One observer's raw belief state — implementation tag + JSON of the backend's own state type. See SPEC §8.2.
+#[derive(Debug, Clone)]
+pub struct RawBeliefState {
+    pub implementation: Implementation,
+    pub json: String,
+}
 
 /// Linear-uniform amount sweep across `(0, capacity)`. The k-th sample lands at `(k + 1) · capacity / (count + 1)`
 /// for `k ∈ 0..count`. Endpoints `0` and `capacity` are excluded (structurally saturated; sampling them would inflate
@@ -149,6 +156,12 @@ pub trait NodeBackend: Send + Sync {
     /// `network` so the analysis layer can join directly. Sweep is the shared [`linear_sweep`] grid: `SAMPLE_COUNT`
     /// samples across `(0, capacity)`, endpoints excluded (see [`linear_sweep`] for why).
     async fn snapshot(&self, network: &Network, aliases: &AliasMap) -> Result<ChannelBeliefs, BackendError>;
+
+    /// Capture this observer's raw learned routing model as JSON — no per-edge compute. Default errors; non-belief
+    /// backends are skipped. See SPEC §8.2.
+    async fn snapshot_state(&self) -> Result<RawBeliefState, BackendError> {
+        Err(BackendError::Remote("snapshot_state not implemented for this backend".into()))
+    }
 }
 
 #[cfg(test)]

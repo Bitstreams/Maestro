@@ -100,6 +100,12 @@ impl NodeBackend for StubBackend {
     async fn snapshot(&self, _: &Network, _: &AliasMap) -> Result<ChannelBeliefs, BackendError> {
         Ok(ChannelBeliefs::new())
     }
+    async fn snapshot_state(&self) -> Result<maestro_backend::RawBeliefState, BackendError> {
+        Ok(maestro_backend::RawBeliefState {
+            implementation: maestro_types::Implementation::Cln,
+            json: "{\"edges\":[],\"bounds\":{}}".into(),
+        })
+    }
 }
 
 /// Counts mine_block calls; nothing else.
@@ -343,7 +349,7 @@ async fn end_to_end_load_invalid_experiment_returns_error() {
 
 // ---------- additional engine integration coverage ----------
 
-/// Two snapshot actions in one run must each produce their own `<task>.tar.gz` archive plus one `GraphSnapshot`
+/// Two snapshot actions in one run must each produce their own `<task>/` directory plus one `GraphSnapshot`
 /// event each. Pins the contract that snapshot is per-task, not per-experiment.
 #[tokio::test]
 async fn end_to_end_two_snapshots_produce_two_files() {
@@ -390,8 +396,8 @@ run:
 
     let run_dir = summary.events_jsonl.parent().unwrap();
     for task in ["first_snap", "second_snap"] {
-        let archive = run_dir.join(format!("{task}.tar.gz"));
-        assert!(archive.is_file(), "{task} snapshot archive must exist at {archive:?}");
+        let task_dir = run_dir.join(task);
+        assert!(task_dir.join("topology.json").is_file(), "{task} topology.json must exist in {task_dir:?}");
     }
 
     // events.jsonl must have two `graph_snapshot` records (one pointer per snapshot action firing).

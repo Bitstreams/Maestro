@@ -1,23 +1,15 @@
-//! `Snapshot` action: capture three views of the network at a single instant into `<output-dir>/<task>.tar.gz`
-//! (SPEC §7.11, §12.2; ANALYSIS §3) and emit a lightweight `GraphSnapshot { task, path }` pointer into `events.jsonl`.
-//!
-//! Per-(observer, edge) Brier scores and hop distances are computed here against the ground-truth `Network` so
-//! consumers don't redo the belief-vs-balance join. The four cases (observer knows edge × edge is real) live in
-//! [`brier_for_edge`].
+//! `Snapshot` action: capture ground truth + each observer's raw belief state at one instant into `<output-dir>/<task>/`.
+//! Belief curves and Brier scores are derived post-teardown by [`crate::beliefs`]. See SPEC §7.11, §12.2; ANALYSIS §3.
 
-use std::collections::{HashMap, HashSet};
-
-use maestro_backend::{ChannelBeliefs, ProbabilitySample, SAMPLE_COUNT, linear_sweep};
+use maestro_backend::RawBeliefState;
 use maestro_experiment::Snapshot;
-use maestro_types::{Channel, Network, NetworkEvent};
+use maestro_types::NetworkEvent;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::actions::{ActionContext, check_cancelled};
-use crate::graph_distance::Adjacency;
 use crate::scheduler::ActionOutcome;
 use crate::targets::resolve_nodes;
-use crate::writers::snapshot_writer::{BrierByObserver, EdgeBrier, EdgeBrierKind};
 
 pub async fn handle(ctx: ActionContext, action: Snapshot, cancel: CancellationToken) -> ActionOutcome {
     if let Some(o) = check_cancelled(&cancel) {
@@ -33,12 +25,10 @@ pub async fn handle(ctx: ActionContext, action: Snapshot, cancel: CancellationTo
     }
 
     let task_name = task_name_from_path(&ctx.task_path);
-    debug!(count = observer_aliases.len(), task = %task_name, "snapshotting graph views");
+    debug!(count = observer_aliases.len(), task = %task_name, "capturing snapshot state");
 
-    // Take one read-lock for the topology + bring-up state; overlay authoritative per-channel balances on top. Each
-    // node's local_balance for channels it sources is the daemon's authoritative current value, synchronous with its
-    // settle path (modulo the LND /v1/channels lag — separate issue). This makes the snapshot file consistent at the
-    // moment of capture without depending on event-broadcast timing.
+    // Ground truth: clone the bring-up state and overlay each daemon's authoritative balances, so the capture is
+    // self-consistent at the moment without depending on event-broadcast timing. See SPEC §12.2.
     let mut network = ctx.state.network_read().await.clone();
     for node_alias in ctx.backends.aliases() {
         let Some(backend) = ctx.backends.get(&node_alias) else { continue };
@@ -58,25 +48,19 @@ pub async fn handle(ctx: ActionContext, action: Snapshot, cancel: CancellationTo
             }
         }
     }
-
-    // Invariant: balance ≤ capacity. The GraphML loader enforces it at load time; runtime mutations (delta
-    // accumulation, daemon overlay) can violate it if any of these go sideways: missing reciprocal BalanceDelta on
-    // the other directional record, a daemon mis-reporting under HTLC churn, or a Lagged broadcast that drops the
-    // compensating event. We log a warn (so the bug surfaces in `maestro.log`) and clamp the on-disk value so
-    // downstream analysis doesn't choke on a physical impossibility.
+    // Invariant: balance ≤ capacity. Clamp violations with a warn rather than emit a physical impossibility.
     for (identifier, channel) in network.channels.iter_mut() {
         if channel.balance > channel.capacity {
             warn!(
-                channel = %identifier,
-                source = %channel.source,
-                balance = channel.balance,
-                capacity = channel.capacity,
-                "Snapshot: balance > capacity; clamping to capacity (probable upstream delta/overlay bug)"
+                channel = %identifier, source = %channel.source, balance = channel.balance, capacity = channel.capacity,
+                "Snapshot: balance > capacity; clamping (probable upstream delta/overlay bug)"
             );
             channel.balance = channel.capacity;
         }
     }
-    let mut beliefs: HashMap<String, ChannelBeliefs> = HashMap::new();
+
+    // Capture each observer's raw belief state — no curve compute; that's deferred to post-teardown (SPEC §12.2).
+    let mut states: Vec<(String, RawBeliefState)> = Vec::new();
     for alias in observer_aliases {
         if cancel.is_cancelled() {
             return ActionOutcome::Cancelled;
@@ -85,25 +69,20 @@ pub async fn handle(ctx: ActionContext, action: Snapshot, cancel: CancellationTo
             warn!(node = %alias, "Snapshot: backend not registered; skipping");
             continue;
         };
-        match backend.snapshot(&network, &ctx.aliases).await {
-            Ok(observer_beliefs) => {
-                beliefs.insert(alias, observer_beliefs);
-            }
-            Err(e) => warn!(error = %e, node = %alias, "Snapshot: backend.snapshot failed"),
+        match backend.snapshot_state().await {
+            Ok(state) => states.push((alias, state)),
+            Err(e) => warn!(error = %e, node = %alias, "Snapshot: snapshot_state failed; skipping"),
         }
     }
 
-    let brier_by_observer = compute_brier_by_observer(&network, &beliefs);
-
     let Some(writer) = ctx.snapshot_writer.as_ref() else {
-        debug!("Snapshot: no SnapshotWriter wired (dry-run/test); not writing file or emitting pointer");
+        debug!("Snapshot: no SnapshotWriter wired (dry-run/test); not writing");
         return ActionOutcome::Completed;
     };
-
-    let relative_path = match writer.write(&task_name, &network, beliefs, brier_by_observer).await {
+    let relative_path = match writer.write_capture(&task_name, &network, states).await {
         Ok(p) => p,
         Err(e) => {
-            warn!(error = %e, task = %task_name, "Snapshot: write failed");
+            warn!(error = %e, task = %task_name, "Snapshot: capture write failed");
             return ActionOutcome::Completed;
         }
     };
@@ -116,143 +95,37 @@ pub async fn handle(ctx: ActionContext, action: Snapshot, cancel: CancellationTo
     ActionOutcome::Completed
 }
 
-/// Extract the trailing task name from a path like `"run.tasks.snapshot_all"` → `"snapshot_all"`. Falls back to
-/// the full path if there's no separator.
+/// `"run.tasks.snapshot_all"` → `"snapshot_all"`. Falls back to the full path if there's no separator.
 fn task_name_from_path(path: &str) -> String {
     path.rsplit('.').next().unwrap_or(path).to_string()
-}
-
-/// For each observer in `beliefs`, score every channel in `network.channels ∪ observer.beliefs.keys()`,
-/// excluding self-channels. See [`brier_for_edge`] for the four-case scoring rule and
-/// [`distance_to_edge`] for the distance definition.
-fn compute_brier_by_observer(network: &Network, beliefs: &HashMap<String, ChannelBeliefs>) -> BrierByObserver {
-    let adjacency = Adjacency::build(network);
-    let mut out = BrierByObserver::new();
-    for (observer_alias, observer_beliefs) in beliefs {
-        let distances = adjacency.bfs_from(observer_alias);
-        let mut per_channel: HashMap<String, EdgeBrier> = HashMap::new();
-
-        let channel_identifiers: HashSet<&str> =
-            network.channels.keys().chain(observer_beliefs.keys()).map(String::as_str).collect();
-
-        for channel_identifier in channel_identifiers {
-            let ground_truth = network.channels.get(channel_identifier);
-            // Self-channels: observer knows those balances exactly; out of scope.
-            if let Some(c) = ground_truth
-                && (c.source == *observer_alias || c.destination == *observer_alias)
-            {
-                continue;
-            }
-            // Treat empty curves as "no belief" — the backend produced a slot with no samples.
-            let belief = observer_beliefs.get(channel_identifier).filter(|v| !v.is_empty());
-            let Some((brier, kind)) = brier_for_edge(belief, ground_truth) else { continue };
-            per_channel.insert(
-                channel_identifier.to_string(),
-                EdgeBrier { brier, distance: distance_to_edge(ground_truth, &distances), kind },
-            );
-        }
-
-        out.insert(observer_alias.clone(), per_channel);
-    }
-    out
-}
-
-/// Four-case Brier (observer has belief × edge in ground truth):
-///
-/// | | observer has belief | observer doesn't know edge |
-/// |---|---|---|
-/// | **edge in ground truth** | `matched`: `P_i` from curve, `outcome_i = 1 if amount_i < balance else 0` | `unknown`: `P_i = 0`, same outcome |
-/// | **edge not in ground truth** | `phantom`: `P_i` from curve, `outcome_i = 0` | `None` — not in universe |
-///
-/// The two axes are orthogonal — belief absence forces `P = 0`, ground-truth absence forces `outcome = 0` — so
-/// the code collapses to two branches despite the four cells. `None` covers only the bottom-right (no belief AND
-/// no ground truth), and the caller filters it out before this is invoked.
-///
-/// **Methodological note on `unknown`**: under the P = 0 convention this cell's Brier reduces to
-/// `balance/capacity`, so it's dominated by ground-truth balance rather than belief quality. The returned
-/// `EdgeBrierKind` lets downstream analysis filter or weight by case — the aggregate alone hides this floor.
-fn brier_for_edge(
-    belief: Option<&Vec<ProbabilitySample>>,
-    ground_truth: Option<&Channel>,
-) -> Option<(f64, EdgeBrierKind)> {
-    // Strict less-than matches askrene's boundary convention (`P = 0 at amount ≥ ceiling`): once askrene
-    // learns the exact balance as its ceiling, the sample at `amount = balance` has both P = 0 and
-    // outcome = 0, so they agree. LND's bimodal returns a non-zero P at the boundary so the convention is
-    // immaterial there.
-    let outcome = |amount: u64| ground_truth.map_or(0.0, |c| if amount < c.balance { 1.0 } else { 0.0 });
-    if let Some(curve) = belief {
-        let kind = if ground_truth.is_some() { EdgeBrierKind::Matched } else { EdgeBrierKind::Phantom };
-        let score = mean_squared_error(curve.iter().map(|s| (s.probability, outcome(s.amount))));
-        return Some((score, kind));
-    }
-    let amounts = linear_sweep(ground_truth?.capacity, SAMPLE_COUNT);
-    if amounts.is_empty() {
-        return None;
-    }
-    let score = mean_squared_error(amounts.iter().map(|&a| (0.0, outcome(a))));
-    Some((score, EdgeBrierKind::Unknown))
-}
-
-fn mean_squared_error<I: Iterator<Item = (f64, f64)>>(pairs: I) -> f64 {
-    let mut sum = 0.0;
-    let mut n: u32 = 0;
-    for (p, o) in pairs {
-        sum += (p - o).powi(2);
-        n += 1;
-    }
-    if n == 0 { 0.0 } else { sum / n as f64 }
-}
-
-/// `min(hops(obs, source), hops(obs, destination))`. `None` when:
-/// - the edge is a phantom (not in ground truth) — no endpoints to look up; OR
-/// - both endpoints are in a different connected component than the observer.
-fn distance_to_edge(ground_truth: Option<&Channel>, distances: &HashMap<&str, u32>) -> Option<u32> {
-    let c = ground_truth?;
-    [c.source.as_str(), c.destination.as_str()].into_iter().filter_map(|n| distances.get(n).copied()).min()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{add_test_channel, add_test_node, build_test_ctx, read_snapshot_archive_entry};
-    use maestro_backend::{ChannelBeliefs, ProbabilitySample};
+    use crate::test_support::{add_test_channel, add_test_node, build_test_ctx};
     use maestro_experiment::{NodeTarget, TargetKeyword};
+    use maestro_types::Implementation;
     use maestro_types::Network;
     use std::path::Path;
     use tokio_util::sync::CancellationToken;
 
-    fn dummy_beliefs(channel_identifiers: &[&str]) -> ChannelBeliefs {
-        let mut m = ChannelBeliefs::new();
-        for channel_identifier in channel_identifiers {
-            m.insert((*channel_identifier).into(), vec![ProbabilitySample { amount: 1, probability: 1.0 }]);
-        }
-        m
+    fn read_json(path: &Path) -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(path).unwrap()).expect("valid JSON")
     }
 
-    /// Read one JSON entry from the snapshot tarball at `<run_dir>/<task>.tar.gz` as a UTF-8 string —
-    /// the per-file moral equivalent of the old `std::fs::read_to_string(<task>/<name>)`.
-    fn read_archive_entry(run_dir: &Path, task: &str, name: &str) -> String {
-        let archive = run_dir.join(format!("{task}.tar.gz"));
-        let bytes = read_snapshot_archive_entry(&archive, name);
-        String::from_utf8(bytes).expect("snapshot entry is UTF-8 JSON")
+    async fn snapshot_all(ctx: &ActionContext) -> ActionOutcome {
+        handle(ctx.clone(), Snapshot { target: NodeTarget::Keyword(TargetKeyword::All) }, CancellationToken::new())
+            .await
     }
 
     #[tokio::test]
-    async fn emits_one_pointer_event_per_invocation() {
+    async fn emits_one_pointer_event_pointing_at_the_dir() {
         let tc = build_test_ctx(Network::new(), None);
-        let alice = add_test_node(&tc.ctx, "alice", "pk-alice").await;
-        let bob = add_test_node(&tc.ctx, "bob", "pk-bob").await;
-        alice.set_snapshot_response(dummy_beliefs(&["ab_f"]));
-        bob.set_snapshot_response(dummy_beliefs(&["ab_b"]));
-
+        add_test_node(&tc.ctx, "alice", "pk-alice").await;
+        add_test_node(&tc.ctx, "bob", "pk-bob").await;
         let mut sub = tc.ctx.events_sender.subscribe();
-        let outcome = handle(
-            tc.ctx.clone(),
-            Snapshot { target: NodeTarget::Keyword(TargetKeyword::All) },
-            CancellationToken::new(),
-        )
-        .await;
-        assert_eq!(outcome, ActionOutcome::Completed);
+        assert_eq!(snapshot_all(&tc.ctx).await, ActionOutcome::Completed);
 
         let mut pointers = Vec::new();
         while let Ok(ev) = sub.try_recv() {
@@ -260,33 +133,26 @@ mod tests {
                 pointers.push((task, path));
             }
         }
-        assert_eq!(pointers.len(), 1, "exactly one pointer event per snapshot action firing");
+        assert_eq!(pointers.len(), 1, "exactly one pointer per firing");
         let (task, path) = &pointers[0];
-        assert_eq!(path, &format!("{task}.tar.gz"), "pointer path is the per-task archive filename");
+        assert_eq!(path, task, "pointer path is the per-task dir name");
+        assert_eq!(path, "test");
     }
 
     #[tokio::test]
-    async fn writes_observers_into_file() {
+    async fn writes_topology_and_one_state_file_per_observer() {
         let tc = build_test_ctx(Network::new(), None);
-        let alice = add_test_node(&tc.ctx, "alice", "pk-alice").await;
-        let bob = add_test_node(&tc.ctx, "bob", "pk-bob").await;
-        alice.set_snapshot_response(dummy_beliefs(&["ab_f", "ac_f"]));
-        bob.set_snapshot_response(dummy_beliefs(&["ab_b"]));
+        add_test_node(&tc.ctx, "alice", "pk-alice").await;
+        add_test_node(&tc.ctx, "bob", "pk-bob").await;
+        snapshot_all(&tc.ctx).await;
 
-        handle(tc.ctx.clone(), Snapshot { target: NodeTarget::Keyword(TargetKeyword::All) }, CancellationToken::new())
-            .await;
-
-        // test_support builds an ActionContext with `task_path = "test"`, so the archive is `test.tar.gz`.
-        assert!(tc.run_dir.path().join("test.tar.gz").exists(), "snapshot tarball must be written");
-        let raw = read_archive_entry(tc.run_dir.path(), "test", "beliefs.json");
-        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        let alice_map = parsed["beliefs"]["alice"].as_object().unwrap();
-        assert_eq!(alice_map.len(), 2);
-        assert!(alice_map.contains_key("ab_f"));
-        assert!(alice_map.contains_key("ac_f"));
-        let bob_map = parsed["beliefs"]["bob"].as_object().unwrap();
-        assert_eq!(bob_map.len(), 1);
-        assert!(bob_map.contains_key("ab_b"));
+        let task_dir = tc.run_dir.path().join("test");
+        assert!(task_dir.join("topology.json").is_file());
+        // MockBackend defaults to a CLN state.
+        assert!(task_dir.join("state/alice.clnstate").is_file());
+        assert!(task_dir.join("state/bob.clnstate").is_file());
+        // No beliefs are computed live — `observers/` is filled only by the post-teardown pass.
+        assert!(!task_dir.join("observers").exists());
     }
 
     #[tokio::test]
@@ -299,6 +165,7 @@ mod tests {
         )
         .await;
         assert_eq!(outcome, ActionOutcome::Completed);
+        assert!(!tc.run_dir.path().join("test").exists());
     }
 
     #[tokio::test]
@@ -311,150 +178,36 @@ mod tests {
         assert_eq!(outcome, ActionOutcome::Cancelled);
     }
 
-    /// End-to-end check of the snapshot's primary research purpose: an analysis script reads `<task>/{topology,beliefs}.json`,
-    /// joins each observer's `(amount, probability)` samples against ground-truth `network.channels[id].balance`, and
-    /// computes a Brier score. This test scripts an observer's belief, runs the snapshot, then performs the join + score
-    /// in-process and asserts the result matches the closed-form expected value.
     #[tokio::test]
-    async fn snapshot_file_supports_brier_score_against_ground_truth() {
-        use serde_json::Value;
-
-        const CAPACITY: u64 = 10_000_000;
-        const BALANCE: u64 = 5_000_000;
+    async fn overlays_local_balances_onto_topology() {
         let tc = build_test_ctx(Network::new(), None);
         let alice = add_test_node(&tc.ctx, "alice", "pk-alice").await;
         let _bob = add_test_node(&tc.ctx, "bob", "pk-bob").await;
-        // Channel ab_f: source=alice, capacity=10M, balance=5M (set by add_test_channel = capacity/2). Ground truth.
-        add_test_channel(&tc.ctx, "ab_f", "alice", "bob", CAPACITY, "daemon-ab").await;
-
-        // Scripted belief curve: linear-ish probability profile across three amounts.
-        //  amount=1            -> P=1.0  (always sendable)
-        //  amount=BALANCE      -> P=0.5  (at the boundary; outcome is 0 under the `amount < balance` convention)
-        //  amount=CAPACITY     -> P=0.0  (never sendable)
-        let mut scripted = ChannelBeliefs::new();
-        scripted.insert(
-            "ab_f".into(),
-            vec![
-                ProbabilitySample { amount: 1, probability: 1.0 },
-                ProbabilitySample { amount: BALANCE, probability: 0.5 },
-                ProbabilitySample { amount: CAPACITY, probability: 0.0 },
-            ],
-        );
-        alice.set_snapshot_response(scripted);
+        add_test_channel(&tc.ctx, "ab_f", "alice", "bob", 1_000_000, "daemon-ab").await;
+        alice.set_balances_response(vec![("daemon-ab".into(), 750_000)]);
 
         handle(tc.ctx.clone(), Snapshot { target: NodeTarget::Identifier("alice".into()) }, CancellationToken::new())
             .await;
 
-        // Load both on-disk artifacts (extracted from the snapshot tarball) and reconstruct an analysis-style join.
-        let archive_path = tc.run_dir.path().join("test.tar.gz");
-        let topology_raw = crate::test_support::read_snapshot_archive_entry(&archive_path, "topology.json");
-        let beliefs_raw = crate::test_support::read_snapshot_archive_entry(&archive_path, "beliefs.json");
-        let topology: Value = serde_json::from_slice(&topology_raw).expect("topology must be valid JSON");
-        let beliefs: Value = serde_json::from_slice(&beliefs_raw).expect("beliefs must be valid JSON");
-
-        let ground_truth_balance =
-            topology["topology"]["channels"]["ab_f"]["balance"].as_u64().expect("ground-truth balance must round-trip");
-        assert_eq!(
-            ground_truth_balance, BALANCE,
-            "topology.channels[ab_f].balance must match the configured ground truth"
-        );
-
-        let probabilities =
-            beliefs["beliefs"]["alice"]["ab_f"].as_array().expect("alice's belief for ab_f must be present");
-
-        // Compute Brier score: mean of (P - outcome)^2 across the samples. `outcome` is 1 if amount < balance else 0 —
-        // strict less-than matches askrene's `P = 0 at amount ≥ ceiling` boundary convention (see `brier_for_edge`).
-        let mut squared_errors = Vec::with_capacity(probabilities.len());
-        for sample in probabilities {
-            // `ProbabilitySample` serializes as `{ "amount": N, "probability": N }` (struct, not tuple).
-            let amount = sample["amount"].as_u64().expect("amount is u64");
-            let probability = sample["probability"].as_f64().expect("probability is f64");
-            let outcome: f64 = if amount < ground_truth_balance { 1.0 } else { 0.0 };
-            squared_errors.push((probability - outcome).powi(2));
-        }
-        let brier = squared_errors.iter().sum::<f64>() / squared_errors.len() as f64;
-
-        // Closed-form expected:
-        //   sample 1: P=1.0, outcome=1, (1-1)^2 = 0
-        //   sample 2: P=0.5, outcome=0 (amount==balance, strict less-than fails), (0.5-0)^2 = 0.25
-        //   sample 3: P=0.0, outcome=0, (0-0)^2 = 0
-        //   mean = 0.25 / 3 ≈ 0.0833
-        let expected = 0.25 / 3.0;
-        assert!((brier - expected).abs() < 1e-9, "brier {brier} should equal {expected}");
+        let parsed = read_json(&tc.run_dir.path().join("test/topology.json"));
+        assert_eq!(parsed["topology"]["channels"]["ab_f"]["balance"].as_u64(), Some(750_000));
     }
 
-    // ---------- snapshot composer corner cases ----------
-
-    /// When a target observer is missing its backend in the registry, the snapshot must still complete and produce a
-    /// file with whatever observers DID have backends. Missing observers simply don't appear in `observers`.
     #[tokio::test]
-    async fn snapshot_skips_observers_with_missing_backends() {
-        use serde_json::Value;
-
+    async fn skips_observers_with_missing_backends() {
         let tc = build_test_ctx(Network::new(), None);
-        let alice = add_test_node(&tc.ctx, "alice", "pk-alice").await;
+        add_test_node(&tc.ctx, "alice", "pk-alice").await;
         let _bob = add_test_node(&tc.ctx, "bob", "pk-bob").await;
-        alice.set_snapshot_response(dummy_beliefs(&["ab_f"]));
-        // Drop bob's backend to simulate a Remove that ran before the snapshot's target resolved.
         tc.ctx.backends.remove("bob");
 
-        let outcome = handle(
-            tc.ctx.clone(),
-            Snapshot { target: NodeTarget::Keyword(TargetKeyword::All) },
-            CancellationToken::new(),
-        )
-        .await;
-        assert_eq!(outcome, ActionOutcome::Completed);
-
-        let raw = read_archive_entry(tc.run_dir.path(), "test", "beliefs.json");
-        let parsed: Value = serde_json::from_str(&raw).unwrap();
-        let observed = parsed["beliefs"].as_object().expect("beliefs map");
-        assert!(observed.contains_key("alice"), "alice's beliefs must be present");
-        assert!(!observed.contains_key("bob"), "bob has no backend → no beliefs entry");
+        assert_eq!(snapshot_all(&tc.ctx).await, ActionOutcome::Completed);
+        let state_dir = tc.run_dir.path().join("test/state");
+        assert!(state_dir.join("alice.clnstate").is_file());
+        assert!(!state_dir.join("bob.clnstate").exists(), "removed backend → no state file");
     }
 
-    /// A backend whose `snapshot()` errors is logged-and-skipped: the snapshot file is still produced with the
-    /// other observers' beliefs.
     #[tokio::test]
-    async fn snapshot_skips_observer_on_backend_error() {
-        use crate::test_support::MockBackend;
-        use serde_json::Value;
-        use std::sync::Arc;
-
-        let tc = build_test_ctx(Network::new(), None);
-        let alice = add_test_node(&tc.ctx, "alice", "pk-alice").await;
-        alice.set_snapshot_response(dummy_beliefs(&["ab_f"]));
-        // Bob's backend returns an empty map from snapshot(). The handler still records under "bob" with an empty
-        // entry — a valid response meaning "I have no beliefs to share".
-        let bob = Arc::new(MockBackend::new("pk-bob-empty"));
-        tc.ctx.backends.insert("bob".into(), bob);
-        {
-            use maestro_types::{Implementation as Impl, Node};
-            use std::collections::HashMap as HMap;
-            let net_arc = tc.ctx.state.network_arc();
-            let mut net = net_arc.write().await;
-            net.nodes.insert(
-                "bob".into(),
-                Node { identifier: "bob".into(), implementation: Impl::Cln, online: true, metadata: HMap::new() },
-            );
-        }
-        let _ = tc.ctx.aliases.bind_node("bob", "pk-bob-empty");
-
-        handle(tc.ctx.clone(), Snapshot { target: NodeTarget::Keyword(TargetKeyword::All) }, CancellationToken::new())
-            .await;
-
-        let raw = read_archive_entry(tc.run_dir.path(), "test", "beliefs.json");
-        let parsed: Value = serde_json::from_str(&raw).unwrap();
-        let alice_beliefs = parsed["beliefs"]["alice"].as_object().unwrap();
-        assert_eq!(alice_beliefs.len(), 1, "alice's belief survived");
-        let bob_beliefs = parsed["beliefs"]["bob"].as_object().unwrap();
-        assert!(bob_beliefs.is_empty(), "bob's backend returned empty map → empty observer entry");
-    }
-
-    /// Snapshot with zero observers in the resolved target produces no directory (the handler returns Completed
-    /// before invoking the writer) — and emits no pointer event.
-    #[tokio::test]
-    async fn snapshot_no_observers_produces_no_file() {
+    async fn no_observers_produces_no_dir_and_no_pointer() {
         let tc = build_test_ctx(Network::new(), None);
         let mut sub = tc.ctx.events_sender.subscribe();
         handle(tc.ctx.clone(), Snapshot { target: NodeTarget::Identifier("nope".into()) }, CancellationToken::new())
@@ -466,235 +219,32 @@ mod tests {
                 pointer_seen = true;
             }
         }
-        assert!(!pointer_seen, "no observers → no GraphSnapshot pointer");
+        assert!(!pointer_seen);
     }
 
-    /// When a backend reports authoritative balances via `local_channel_balances`, those overwrite the network's
-    /// `balance` field in the snapshot file (synchronizes file's ground-truth with daemon's view at snapshot moment).
+    /// Full path: capture raw state live, then the post-teardown pass expands it into `observers/<o>.json` with
+    /// beliefs + Brier. Alice observes a bob↔carol channel she isn't an endpoint of.
     #[tokio::test]
-    async fn snapshot_overlays_local_balances_onto_network() {
-        use serde_json::Value;
-
-        let tc = build_test_ctx(Network::new(), None);
-        let alice = add_test_node(&tc.ctx, "alice", "pk-alice").await;
-        let _bob = add_test_node(&tc.ctx, "bob", "pk-bob").await;
-        add_test_channel(&tc.ctx, "ab_f", "alice", "bob", 1_000_000, "daemon-ab").await;
-        // Alice's backend reports a different balance for "daemon-ab" than what was registered in the network state.
-        alice.set_balances_response(vec![("daemon-ab".into(), 750_000)]);
-        alice.set_snapshot_response(dummy_beliefs(&["ab_f"]));
-
-        handle(tc.ctx.clone(), Snapshot { target: NodeTarget::Identifier("alice".into()) }, CancellationToken::new())
-            .await;
-
-        let raw = read_archive_entry(tc.run_dir.path(), "test", "topology.json");
-        let parsed: Value = serde_json::from_str(&raw).unwrap();
-        let written_balance = parsed["topology"]["channels"]["ab_f"]["balance"].as_u64().unwrap();
-        assert_eq!(written_balance, 750_000, "local_channel_balances must take precedence over network state");
-    }
-
-    // ---------- per-edge Brier + distance ----------
-
-    fn sample(amount: u64, probability: f64) -> ProbabilitySample {
-        ProbabilitySample { amount, probability }
-    }
-
-    fn test_channel(id: &str, source: &str, destination: &str, capacity: u64, balance: u64) -> maestro_types::Channel {
-        use maestro_types::{Channel, ChannelPolicy};
-        use std::collections::HashMap as HMap;
-        Channel {
-            identifier: id.into(),
-            source: source.into(),
-            destination: destination.into(),
-            capacity,
-            balance,
-            forwards_count: 0,
-            closed: false,
-            policy: ChannelPolicy {
-                fee_base: 0,
-                fee_per_million: 0,
-                htlc_minimum: 1,
-                htlc_maximum: 0,
-                cltv_expiry_delta: 40,
-                enabled: true,
-                max_accepted_htlcs: 483,
-                max_htlc_value_in_flight: 0,
-            },
-            metadata: HMap::new(),
-        }
-    }
-
-    #[test]
-    fn brier_for_edge_matched_case_matches_closed_form() {
-        // capacity=10M, balance=5M. Samples at amounts {1, 5M, 10M} with P {1.0, 0.5, 0.0}.
-        // outcomes (amount < balance): 1, 0, 0. Squared errors: 0, 0.25, 0. Mean = 0.25/3.
-        let curve = vec![sample(1, 1.0), sample(5_000_000, 0.5), sample(10_000_000, 0.0)];
-        let c = test_channel("ab_f", "a", "b", 10_000_000, 5_000_000);
-        let (got, kind) = brier_for_edge(Some(&curve), Some(&c)).expect("matched case yields a Brier");
-        assert!((got - 0.25 / 3.0).abs() < 1e-12, "got {got}");
-        assert_eq!(kind, EdgeBrierKind::Matched);
-    }
-
-    #[test]
-    fn brier_for_edge_phantom_is_mean_of_p_squared() {
-        // Observer believes in a non-existent edge. Outcome = 0 for all samples.
-        let curve = vec![sample(1, 0.5), sample(100, 0.3)];
-        let (got, kind) = brier_for_edge(Some(&curve), None).expect("phantom case yields a Brier");
-        // Squared errors: 0.25, 0.09. Mean = 0.17.
-        assert!((got - 0.17).abs() < 1e-12, "got {got}");
-        assert_eq!(kind, EdgeBrierKind::Phantom);
-    }
-
-    #[test]
-    fn brier_for_edge_unknown_is_fraction_of_samples_below_balance() {
-        // Observer has no belief; ground truth says capacity=10M, balance=5M. P=0 for every sample on the
-        // SAMPLE_COUNT=100 grid. Outcome=1 for samples where amount < 5M.
-        //   amount_k = (k+1) * 10M / 101 for k=0..99
-        //   amount_k < 5M  iff  (k+1) < 50.5  iff  k+1 ≤ 50
-        // → 50 samples with outcome=1, contributing (0-1)² = 1 each. Mean = 50/100 = 0.5.
-        let c = test_channel("ab_f", "a", "b", 10_000_000, 5_000_000);
-        let (got, kind) = brier_for_edge(None, Some(&c)).expect("unknown case yields a Brier");
-        assert!((got - 0.5).abs() < 1e-12, "got {got}");
-        assert_eq!(kind, EdgeBrierKind::Unknown);
-    }
-
-    #[test]
-    fn brier_for_edge_unknown_with_zero_capacity_is_skipped() {
-        // Degenerate channel: linear_sweep returns empty → cannot compute Brier; return None so the
-        // caller drops the entry.
-        let c = test_channel("ab_f", "a", "b", 0, 0);
-        assert!(brier_for_edge(None, Some(&c)).is_none());
-    }
-
-    #[tokio::test]
-    async fn snapshot_brier_omits_self_channels() {
-        use serde_json::Value;
-
-        let tc = build_test_ctx(Network::new(), None);
-        let alice = add_test_node(&tc.ctx, "alice", "pk-alice").await;
-        let _bob = add_test_node(&tc.ctx, "bob", "pk-bob").await;
-        // ab_f has alice as source → alice's self-channel.
-        add_test_channel(&tc.ctx, "ab_f", "alice", "bob", 10_000_000, "daemon-ab").await;
-        let mut scripted = ChannelBeliefs::new();
-        scripted.insert("ab_f".into(), vec![sample(1, 1.0)]);
-        alice.set_snapshot_response(scripted);
-
-        handle(tc.ctx.clone(), Snapshot { target: NodeTarget::Identifier("alice".into()) }, CancellationToken::new())
-            .await;
-
-        let raw = read_archive_entry(tc.run_dir.path(), "test", "brier.json");
-        let parsed: Value = serde_json::from_str(&raw).unwrap();
-        let alice_brier = parsed["brier"]["alice"].as_object().expect("alice has a brier entry");
-        assert!(!alice_brier.contains_key("ab_f"), "self-channel ab_f must not appear in brier['alice']");
-    }
-
-    /// Observer has no belief for a real edge they're not an endpoint of: per the four-case table,
-    /// P=0 for every sample on the canonical grid and the Brier reduces to the fraction of samples
-    /// where amount < balance.
-    #[tokio::test]
-    async fn snapshot_brier_unknown_edge_to_observer() {
-        use serde_json::Value;
-
+    async fn capture_then_compute_writes_observer_beliefs() {
         let tc = build_test_ctx(Network::new(), None);
         let alice = add_test_node(&tc.ctx, "alice", "pk-alice").await;
         let _bob = add_test_node(&tc.ctx, "bob", "pk-bob").await;
         let _carol = add_test_node(&tc.ctx, "carol", "pk-carol").await;
-        // bc_f: alice is not an endpoint. capacity=10M, balance=5M (add_test_channel sets balance = capacity/2).
-        add_test_channel(&tc.ctx, "bc_f", "bob", "carol", 10_000_000, "daemon-bc").await;
-        // Alice has no beliefs at all.
-        alice.set_snapshot_response(ChannelBeliefs::new());
-
-        handle(tc.ctx.clone(), Snapshot { target: NodeTarget::Identifier("alice".into()) }, CancellationToken::new())
-            .await;
-
-        let raw = read_archive_entry(tc.run_dir.path(), "test", "brier.json");
-        let parsed: Value = serde_json::from_str(&raw).unwrap();
-        let entry = &parsed["brier"]["alice"]["bc_f"];
-        let got = entry["brier"].as_f64().expect("brier present for unknown-to-observer edge");
-        assert!((got - 0.5).abs() < 1e-12, "expected 0.5, got {got}");
-        // Alice has no incident channels in this fixture, so bob and carol are unreachable from alice →
-        // distance is None.
-        assert!(entry["distance"].is_null(), "alice has no channels → bc_f unreachable");
-        assert_eq!(entry["kind"].as_str(), Some("unknown"), "edge in ground truth, no observer belief");
-    }
-
-    /// Observer believes in a channel id that isn't in the ground truth: P from the belief curve, outcome
-    /// fixed at 0 for every sample, distance = null since endpoints aren't recoverable.
-    #[tokio::test]
-    async fn snapshot_brier_phantom_edge_believed_by_observer() {
-        use serde_json::Value;
-
-        let tc = build_test_ctx(Network::new(), None);
-        let alice = add_test_node(&tc.ctx, "alice", "pk-alice").await;
-        let _bob = add_test_node(&tc.ctx, "bob", "pk-bob").await;
-        // No channels are added to the network. Alice's beliefs include "phantom" anyway.
-        let mut scripted = ChannelBeliefs::new();
-        scripted.insert("phantom".into(), vec![sample(1, 0.5), sample(2, 0.3)]);
-        alice.set_snapshot_response(scripted);
-
-        handle(tc.ctx.clone(), Snapshot { target: NodeTarget::Identifier("alice".into()) }, CancellationToken::new())
-            .await;
-
-        let raw = read_archive_entry(tc.run_dir.path(), "test", "brier.json");
-        let parsed: Value = serde_json::from_str(&raw).unwrap();
-        let entry = &parsed["brier"]["alice"]["phantom"];
-        let got = entry["brier"].as_f64().expect("brier present for phantom edge");
-        // Mean of (P_i)² = (0.25 + 0.09) / 2 = 0.17.
-        assert!((got - 0.17).abs() < 1e-12, "expected 0.17, got {got}");
-        assert!(entry["distance"].is_null(), "phantom edges have no endpoints in ground truth → distance null");
-        assert_eq!(entry["kind"].as_str(), Some("phantom"), "observer believes in edge that isn't in ground truth");
-    }
-
-    /// End-to-end: distance reflects hops to the nearer endpoint in the ground-truth graph. Observer alice
-    /// is one hop away from a bob↔carol channel via the alice↔bob link, so distance = 1.
-    #[tokio::test]
-    async fn snapshot_brier_records_hop_distance() {
-        use serde_json::Value;
-
-        let tc = build_test_ctx(Network::new(), None);
-        let alice = add_test_node(&tc.ctx, "alice", "pk-alice").await;
-        let _bob = add_test_node(&tc.ctx, "bob", "pk-bob").await;
-        let _carol = add_test_node(&tc.ctx, "carol", "pk-carol").await;
-        add_test_channel(&tc.ctx, "ab_f", "alice", "bob", 1_000_000, "daemon-ab").await;
         add_test_channel(&tc.ctx, "bc_f", "bob", "carol", 1_000_000, "daemon-bc").await;
-        // Alice has no belief about bc_f — exercises the unknown-to-observer path while still recording distance.
-        alice.set_snapshot_response(ChannelBeliefs::new());
+        // Alice's askrene view: one edge bob→carol, no learned bounds → `[0, capacity]` prior.
+        alice.set_snapshot_state(maestro_backend::RawBeliefState {
+            implementation: Implementation::Cln,
+            json: r#"{"edges":[{"short_channel_id":"100x1x0","direction":0,"source":"pk-bob","destination":"pk-carol","amount_msat":1000000}],"bounds":{}}"#.into(),
+        });
 
         handle(tc.ctx.clone(), Snapshot { target: NodeTarget::Identifier("alice".into()) }, CancellationToken::new())
             .await;
+        let writer = tc.ctx.snapshot_writer.as_ref().unwrap();
+        crate::beliefs::compute_pending(writer, &tc.ctx.aliases).await;
 
-        let raw = read_archive_entry(tc.run_dir.path(), "test", "brier.json");
-        let parsed: Value = serde_json::from_str(&raw).unwrap();
-        // alice→bob is alice's own channel (skipped). The remaining entry is bc_f.
-        let entry = &parsed["brier"]["alice"]["bc_f"];
-        assert_eq!(entry["distance"].as_u64(), Some(1), "bob is 1 hop from alice; carol is 2");
-        assert_eq!(entry["kind"].as_str(), Some("unknown"));
-    }
-
-    /// Multiple observers each contribute beliefs for different channels; the snapshot file groups them under
-    /// distinct observer keys.
-    #[tokio::test]
-    async fn snapshot_multi_observer_isolation() {
-        use serde_json::Value;
-
-        let tc = build_test_ctx(Network::new(), None);
-        let alice = add_test_node(&tc.ctx, "alice", "pk-alice").await;
-        let bob = add_test_node(&tc.ctx, "bob", "pk-bob").await;
-        alice.set_snapshot_response(dummy_beliefs(&["ab_f", "ab_b"]));
-        bob.set_snapshot_response(dummy_beliefs(&["cd_f"]));
-
-        handle(tc.ctx.clone(), Snapshot { target: NodeTarget::Keyword(TargetKeyword::All) }, CancellationToken::new())
-            .await;
-
-        let raw = read_archive_entry(tc.run_dir.path(), "test", "beliefs.json");
-        let parsed: Value = serde_json::from_str(&raw).unwrap();
-        let alice_map = parsed["beliefs"]["alice"].as_object().unwrap();
-        let bob_map = parsed["beliefs"]["bob"].as_object().unwrap();
-        assert_eq!(alice_map.len(), 2);
-        assert_eq!(bob_map.len(), 1);
-        // Cross-pollination would be a bug — verify by channel-key presence.
-        assert!(alice_map.contains_key("ab_f"));
-        assert!(alice_map.contains_key("ab_b"));
-        assert!(bob_map.contains_key("cd_f"));
-        assert!(!alice_map.contains_key("cd_f"), "cross-pollination");
+        let parsed = read_json(&tc.run_dir.path().join("test/observers/alice.json"));
+        assert_eq!(parsed["observer"], "alice");
+        assert!(parsed["beliefs"]["bc_f"].is_array(), "alice has a belief curve for bc_f");
+        assert_eq!(parsed["brier"]["bc_f"]["kind"].as_str(), Some("matched"));
     }
 }

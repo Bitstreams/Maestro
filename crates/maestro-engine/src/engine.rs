@@ -229,6 +229,12 @@ impl Engine {
 
         tear_down(self.config.factory.clone(), backends.clone()).await;
 
+        // Beliefs are computed now, post-teardown: daemons are gone, so the snapshot's deferred per-edge expansion
+        // runs with full RAM and no contention, streaming one observer at a time. See SPEC §12.2.
+        if let Some(writer) = &snapshot_writer {
+            crate::beliefs::compute_pending(writer, &aliases).await;
+        }
+
         // Drop driver.state to close the reconcile rx.
         drop(driver.state);
         reconcile_handle.abort();
