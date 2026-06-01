@@ -54,10 +54,34 @@ pub async fn spawn(
     tracing::debug!(status = response.status().as_u16(), "clnrest websocket upgrade complete");
 
     let (tx, rx) = mpsc::channel(buffer);
-    let (reconcile_sender, reconcile_receiver) = mpsc::channel::<()>(8);
+    let (reconcile_sender, mut reconcile_receiver) = mpsc::channel::<()>(8);
+    let rune = rune.to_string();
+    // Resilient subscriber: reconnect on drop with capped backoff; stop when the receiver is gone. See SPEC §11.4.
     tokio::spawn(async move {
-        if let Err(e) = run(ws_stream, observer, tx, http, reconcile_receiver).await {
-            tracing::error!(error = %e, "clnrest event subscriber stopped");
+        let mut ws = ws_stream;
+        let mut backoff = Duration::from_millis(500);
+        loop {
+            match run(ws, &observer, &tx, &http, &mut reconcile_receiver).await {
+                Ok(()) => break,
+                Err(e) => tracing::warn!(error = %e, observer = %observer, "clnrest subscriber dropped; reconnecting"),
+            }
+            if tx.is_closed() {
+                break;
+            }
+            ws = loop {
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+                if tx.is_closed() {
+                    return;
+                }
+                match reconnect(&ws_url, &rune).await {
+                    Ok(stream) => {
+                        backoff = Duration::from_millis(500);
+                        break stream;
+                    }
+                    Err(e) => tracing::warn!(error = %e, observer = %observer, "clnrest reconnect failed; retrying"),
+                }
+            };
         }
     });
     Ok((rx, reconcile_sender))
@@ -87,12 +111,20 @@ fn build_request(
 
 type WsStream = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
+/// Re-establish the clnrest websocket for the reconnect loop. See SPEC §11.4.
+async fn reconnect(ws_url: &str, rune: &str) -> Result<WsStream, TransportError> {
+    let request = build_request(ws_url, rune)?;
+    let (ws, _response) =
+        tokio_tungstenite::connect_async(request).await.map_err(|e| TransportError::WebSocket(e.to_string()))?;
+    Ok(ws)
+}
+
 async fn run(
     mut ws: WsStream,
-    observer: String,
-    tx: mpsc::Sender<NetworkEvent>,
-    http: HttpClient,
-    mut reconcile_receiver: mpsc::Receiver<()>,
+    observer: &str,
+    tx: &mpsc::Sender<NetworkEvent>,
+    http: &HttpClient,
+    reconcile_receiver: &mut mpsc::Receiver<()>,
 ) -> Result<(), TransportError> {
     let resolver = Arc::new(ChannelIdentifierResolver::new());
     // engine.io OPEN
@@ -116,7 +148,7 @@ async fn run(
     // Initial BalanceSet for every channel — engine needs ground truth. Also populates the resolver with the
     // alternate-shape ↔ canonical pair for every channel `listpeerchannels` knows about, so subsequent
     // `forward_event`s resolve.
-    if let Err(e) = emit_reconciliation(&http, &observer, &tx, &resolver).await {
+    if let Err(e) = emit_reconciliation(http, observer, tx, &resolver).await {
         tracing::warn!(error = %e, "initial reconciliation failed; engine starts with no balance state");
     }
 
@@ -124,7 +156,7 @@ async fn run(
     // bookkeeper-on → `coin_movement` is canonical, `forward_event` is suppressed (avoids double-counting
     // forwards). bookkeeper-off → only `forward_event` fires; end-node sends/receives are uncovered until
     // the next reconciliation BalanceSet.
-    let bookkeeper_active = probe_bookkeeper(&http).await;
+    let bookkeeper_active = probe_bookkeeper(http).await;
     resolver.set_bookkeeper_active(bookkeeper_active);
     if bookkeeper_active {
         tracing::info!(observer = %observer, "bookkeeper plugin detected; coin_movement is the canonical balance stream");
@@ -153,7 +185,7 @@ async fn run(
 
         match next_step {
             NextStep::Reconcile => {
-                if let Err(e) = emit_reconciliation(&http, &observer, &tx, &resolver).await {
+                if let Err(e) = emit_reconciliation(http, observer, tx, &resolver).await {
                     tracing::warn!(error = %e, "engine-triggered reconciliation failed");
                 }
                 continue;
@@ -184,7 +216,7 @@ async fn run(
                     }
                 };
 
-                if let Err(e) = handle_engine_frame(&frame, &observer, &mut ws, &tx, &resolver).await {
+                if let Err(e) = handle_engine_frame(&frame, observer, &mut ws, tx, &resolver).await {
                     match e {
                         TransportError::ConnectError(_) | TransportError::ServerClosed => return Err(e),
                         _ => tracing::warn!(error = %e, frame, "skipping malformed frame"),

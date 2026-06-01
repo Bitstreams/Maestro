@@ -6,10 +6,9 @@
 //! Flow: resolve source+destination → invoice on destination → pay from source. Per-payment errors log but don't
 //! abort streaming.
 //!
-//! Streaming dispatches each payment on a spawned task. An inline `.await` would gate the next inter-arrival on the
-//! current payment's settlement RPC (up to 60s on LND), capping throughput at `1 / settlement_latency` regardless of
-//! the configured λ. Sampling (source, destination, amount) stays on the single-threaded loop so per-task RNG
-//! determinism is preserved; only the network I/O is parallelized.
+//! Streaming dispatches each payment on a spawned task (so a slow settlement doesn't gate the next inter-arrival),
+//! capped at `MAX_INFLIGHT_PAYMENTS` with backpressure at the cap. Sampling stays on the loop for per-task RNG
+//! determinism. See SPEC §7.1.
 
 use crate::actions::{ActionContext, check_cancelled};
 use crate::scheduler::ActionOutcome;
@@ -22,6 +21,9 @@ use rand_distr::{Distribution as RandDist, Exp};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
+
+/// Cap on concurrent in-flight payments — bounds the pile-up that otherwise saturates the host. See SPEC §7.1.
+const MAX_INFLIGHT_PAYMENTS: usize = 64;
 
 pub async fn handle(ctx: ActionContext, action: Payment, cancel: CancellationToken) -> ActionOutcome {
     if let Some(o) = check_cancelled(&cancel) {
@@ -114,6 +116,13 @@ pub async fn handle(ctx: ActionContext, action: Payment, cancel: CancellationTok
                 if let Some((source, destination, amount)) =
                     sample_fire(&action, &source_candidates, &destination_candidates, &mut rng)
                 {
+                    // At the cap, wait for a slot before spawning (backpressure). Reaping one keeps in-flight ≤ cap.
+                    if inflight.len() >= MAX_INFLIGHT_PAYMENTS {
+                        tokio::select! {
+                            _ = inflight.join_next() => {}
+                            _ = cancel.cancelled() => break ActionOutcome::Cancelled,
+                        }
+                    }
                     inflight.spawn(fire_one(ctx.clone(), source, destination, amount, fired));
                 }
                 fired = fired.saturating_add(1);

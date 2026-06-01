@@ -540,6 +540,8 @@ Per firing:
 
 Per-firing errors do not interrupt the stream.
 
+Streaming dispatches each `pay_invoice` on a spawned task so a slow settlement doesn't gate the next inter-arrival, but in-flight payments are capped (`MAX_INFLIGHT_PAYMENTS`): at the cap the dispatch loop backpressures (waits for a slot) before spawning the next. Without it, slow pays — large amounts or MPP that exhaust pathfinding to the client timeout — pile up unbounded and saturate the host: hundreds of simultaneous pathfinds stall the runtime and drop daemon event streams. Under the cap the Poisson schedule is unaffected.
+
 ### 7.2 MineBlocks
 
 ```rust
@@ -973,6 +975,8 @@ When the state task receives `broadcast::error::RecvError::Lagged(n)`, it forwar
 This is the only mechanism by which `BalanceSet` is preferred over `BalanceDelta` at steady state. Backends emit deltas during normal operation because they are smaller and order-preserving; sets are the recovery mechanism.
 
 In-flight HTLC tracker state on the LND backend is not part of reconciliation; a missed `forward_event` results in a dropped `BalanceDelta` recovered through the next set.
+
+**Subscriber resilience.** A daemon's event subscription can drop mid-run (the CLN clnrest socket closes under load). The subscriber reconnects with capped backoff and re-runs its startup reconciliation, so the gap's missed events return as a fresh `BalanceSet` sweep rather than being lost; it stops only when the engine drops the receiver at teardown. Without this, a dropped CLN stream was permanent — the engine silently went blind to that node for the rest of the run.
 
 ---
 
