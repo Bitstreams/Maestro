@@ -8,9 +8,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::stream::BoxStream;
-use maestro_backend::{
-    AliasMap, BackendError, BlockHash, ChannelBeliefs, NodeBackend, SettlementBackend, TransactionIdentifier,
-};
+use maestro_backend::{AliasMap, BackendError, BlockHash, NodeBackend, SettlementBackend, TransactionIdentifier};
 use maestro_engine::actions::lifecycle::NodeFactory;
 use maestro_engine::backends::DynBackend;
 use maestro_engine::{Engine, EngineConfig, EngineError, StateConfig};
@@ -97,13 +95,10 @@ impl NodeBackend for StubBackend {
     async fn local_channel_balances(&self) -> Result<Vec<(String, u64)>, BackendError> {
         Ok(Vec::new())
     }
-    async fn snapshot(&self, _: &Network, _: &AliasMap) -> Result<ChannelBeliefs, BackendError> {
-        Ok(ChannelBeliefs::new())
-    }
-    async fn snapshot_state(&self) -> Result<maestro_backend::RawBeliefState, BackendError> {
+    async fn snapshot_state(&self, _: &Network, _: &AliasMap) -> Result<maestro_backend::RawBeliefState, BackendError> {
         Ok(maestro_backend::RawBeliefState {
             implementation: maestro_types::Implementation::Cln,
-            json: "{\"edges\":[],\"bounds\":{}}".into(),
+            json: "{\"edges\":[]}".into(),
         })
     }
 }
@@ -349,7 +344,7 @@ async fn end_to_end_load_invalid_experiment_returns_error() {
 
 // ---------- additional engine integration coverage ----------
 
-/// Two snapshot actions in one run must each produce their own `<task>/` directory plus one `GraphSnapshot`
+/// Two snapshot actions in one run must each produce their own `<task>.tar.gzip` archive plus one `GraphSnapshot`
 /// event each. Pins the contract that snapshot is per-task, not per-experiment.
 #[tokio::test]
 async fn end_to_end_two_snapshots_produce_two_files() {
@@ -396,8 +391,9 @@ run:
 
     let run_dir = summary.events_jsonl.parent().unwrap();
     for task in ["first_snap", "second_snap"] {
-        let task_dir = run_dir.join(task);
-        assert!(task_dir.join("topology.json").is_file(), "{task} topology.json must exist in {task_dir:?}");
+        let archive = run_dir.join(format!("{task}.tar.gzip"));
+        assert!(archive.is_file(), "{task} must be archived to {archive:?}");
+        assert!(!run_dir.join(task).exists(), "{task} directory removed after archiving");
     }
 
     // events.jsonl must have two `graph_snapshot` records (one pointer per snapshot action firing).

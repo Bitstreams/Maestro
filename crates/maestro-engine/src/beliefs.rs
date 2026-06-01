@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use maestro_backend::{AliasMap, ChannelBeliefs, ProbabilitySample, SAMPLE_COUNT, linear_sweep};
+use maestro_backend::{ChannelBeliefs, ProbabilitySample, SAMPLE_COUNT, linear_sweep};
 use maestro_types::{Channel, Network};
 use serde::Deserialize;
 use tracing::warn;
@@ -21,15 +21,15 @@ struct TopologyFile {
 }
 
 /// Expand every captured snapshot into per-observer belief + Brier files, streaming one observer at a time.
-pub async fn compute_pending(writer: &SnapshotWriter, aliases: &AliasMap) {
+pub async fn compute_pending(writer: &SnapshotWriter) {
     for dir in writer.pending_captures() {
-        if let Err(e) = compute_dir(&dir, aliases, writer).await {
+        if let Err(e) = compute_dir(&dir, writer).await {
             warn!(error = %e, dir = %dir.display(), "snapshot: belief computation failed");
         }
     }
 }
 
-async fn compute_dir(dir: &Path, aliases: &AliasMap, writer: &SnapshotWriter) -> std::io::Result<()> {
+async fn compute_dir(dir: &Path, writer: &SnapshotWriter) -> std::io::Result<()> {
     let topology_raw = tokio::fs::read(dir.join("topology.json")).await?;
     let TopologyFile { timestamp, topology } = serde_json::from_slice(&topology_raw).map_err(std::io::Error::other)?;
     let adjacency = Adjacency::build(&topology);
@@ -50,27 +50,29 @@ async fn compute_dir(dir: &Path, aliases: &AliasMap, writer: &SnapshotWriter) ->
                 continue;
             }
         };
-        let Some(beliefs) = expand(&ext, &json, &topology, aliases, &observer) else { continue };
+        let Some(beliefs) = expand(&ext, &json, &observer) else { continue };
         let brier = score_observer(&observer, &beliefs, &topology, &adjacency);
         writer.write_observer(dir, &observer, timestamp, &beliefs, &brier).await?;
         // `beliefs` and `brier` drop here — freed before the next observer is read.
     }
+    // All observers written — pack the task into `<task>.tar.gzip` and drop the directory. See SPEC §12.2.
+    writer.archive_task(dir).await?;
     Ok(())
 }
 
 /// Deserialize one `.{lnd,cln}state` and expand it to curves via the backend's own port. `None` on a bad parse or
 /// unknown extension (logged).
-fn expand(ext: &str, json: &str, network: &Network, aliases: &AliasMap, observer: &str) -> Option<ChannelBeliefs> {
+fn expand(ext: &str, json: &str, observer: &str) -> Option<ChannelBeliefs> {
     match ext {
         "lndstate" => match serde_json::from_str::<maestro_lnd::LndState>(json) {
-            Ok(s) => Some(maestro_lnd::beliefs_from_state(&s, network, aliases)),
+            Ok(s) => Some(maestro_lnd::beliefs_from_state(&s)),
             Err(e) => {
                 warn!(error = %e, observer, "snapshot: parse lndstate failed; skipping");
                 None
             }
         },
         "clnstate" => match serde_json::from_str::<maestro_cln::ClnState>(json) {
-            Ok(s) => Some(maestro_cln::beliefs_from_state(&s, network, aliases)),
+            Ok(s) => Some(maestro_cln::beliefs_from_state(&s)),
             Err(e) => {
                 warn!(error = %e, observer, "snapshot: parse clnstate failed; skipping");
                 None

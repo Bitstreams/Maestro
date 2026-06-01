@@ -1,6 +1,8 @@
-//! `snapshot()` for CLN: per-edge probability curves driven by askrene's learned `(floor, ceiling)` bounds.
-//! `listchannels` gives per-direction edges; `askrene-listlayers` gives bounds in the `auto` layer. Missing askrene
-//! entry (or older CLN without askrene) defaults bounds to `[0, capacity]`. See `docs/SPEC.md` §9.4.
+//! Belief snapshots for CLN. [`snapshot_state`] captures askrene's learned `(floor, ceiling)` bounds and resolves
+//! them to topology channel aliases; [`beliefs_from_state`] later expands each into a `P(success | amount)` curve
+//! under askrene's uniform-prior model. `listchannels` gives per-direction edges; `askrene-listlayers` gives the
+//! `auto`-layer bounds. Missing askrene entry (or older CLN without askrene) defaults bounds to `[0, capacity]`.
+//! See `docs/SPEC.md` §9.4.
 
 use maestro_backend::{AliasMap, BackendError, ChannelBeliefs, ProbabilitySample, SAMPLE_COUNT, linear_sweep};
 use maestro_types::Network;
@@ -28,86 +30,84 @@ struct ListChannelsResponse {
     channels: Vec<ListChannelsEntry>,
 }
 
-/// Raw belief state for one CLN observer: `listchannels` edges + askrene `auto`-layer bounds. Serialized to
-/// `<observer>.clnstate`. See SPEC §8.2.
+/// Raw belief state for one CLN observer: per-edge askrene `(floor, ceiling)` bounds keyed by topology channel
+/// alias. Serialized to `<observer>.clnstate` — alias-keyed, so it's self-contained for offline analysis. See
+/// SPEC §8.2.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct ClnState {
     pub edges: Vec<ClnEdge>,
-    /// askrene `auto`-layer bounds, keyed `"{scid}/{direction}"` → `(floor, ceiling)` msat; absent → `[0, capacity]` prior.
-    pub bounds: HashMap<String, (u64, u64)>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct ClnEdge {
-    pub short_channel_id: String,
-    pub direction: u8,
-    pub source: String,
-    pub destination: String,
-    pub amount_msat: Option<u64>,
+    /// Topology channel alias, resolved from the daemon's endpoint pubkeys at capture.
+    pub channel: String,
+    pub capacity_msat: u64,
+    /// askrene `auto`-layer bounds (msat); default `[0, capacity]` when unlearned.
+    pub floor: u64,
+    pub ceiling: u64,
 }
 
-/// Fetch raw state (`listchannels` + the `auto` layer) — no curve compute. See SPEC §8.2.
-pub async fn snapshot_state(http: &HttpClient) -> Result<ClnState, BackendError> {
-    let edges: ListChannelsResponse = http.call("listchannels", json!({})).await.map_err(ClnError::Http)?;
+/// Fetch raw state (`listchannels` + the `auto` layer) and resolve it to topology aliases — no per-edge curve
+/// compute. See SPEC §8.2.
+pub async fn snapshot_state(
+    http: &HttpClient,
+    network: &Network,
+    aliases: &AliasMap,
+) -> Result<ClnState, BackendError> {
+    let listing: ListChannelsResponse = http.call("listchannels", json!({})).await.map_err(ClnError::Http)?;
     // askrene-listlayers may not exist on older CLN. Treat any RPC error as "no learned bounds".
     let bounds = match http.call::<Value>("askrene-listlayers", json!({"layer": "auto"})).await {
         Ok(v) => parse_auto_layer(&v),
         Err(_) => HashMap::new(),
     };
-    let edges = edges
-        .channels
-        .into_iter()
-        .map(|e| ClnEdge {
-            short_channel_id: e.short_channel_id,
-            direction: e.direction,
-            source: e.source,
-            destination: e.destination,
-            amount_msat: e.amount_msat,
-        })
-        .collect();
-    Ok(ClnState { edges, bounds })
+    Ok(ClnState { edges: resolve_edges(listing.channels, bounds, network, aliases) })
 }
 
-/// Expand a captured [`ClnState`] into per-edge curves. Pure; runs post-teardown. See SPEC §8.2.
-pub fn beliefs_from_state(state: &ClnState, network: &Network, aliases: &AliasMap) -> ChannelBeliefs {
-    let by_endpoints: HashMap<(String, String), String> =
-        network.channels.values().map(|c| ((c.source.clone(), c.destination.clone()), c.identifier.clone())).collect();
-
-    let mut beliefs: ChannelBeliefs = HashMap::with_capacity(state.edges.len());
-    for edge in &state.edges {
-        let Some(capacity) = edge.amount_msat else {
-            continue;
-        };
-        let Some(source_alias) = aliases.alias_of(&edge.source) else {
-            continue;
-        };
-        let Some(destination_alias) = aliases.alias_of(&edge.destination) else {
-            continue;
-        };
-        let Some(channel_identifier) = by_endpoints.get(&(source_alias, destination_alias)).cloned() else {
-            continue;
-        };
-        let (floor, ceiling) = state
-            .bounds
-            .get(&format!("{}/{}", edge.short_channel_id, edge.direction))
-            .copied()
-            .unwrap_or((0, capacity));
-        let probabilities = linear_sweep(capacity, SAMPLE_COUNT)
-            .into_iter()
-            .map(|amount| ProbabilitySample { amount, probability: askrene_p_success(floor, ceiling, amount) })
-            .collect();
-        beliefs.insert(channel_identifier, probabilities);
-    }
-    beliefs
-}
-
-pub(crate) async fn compose(
-    http: &HttpClient,
+/// Join the daemon's `listchannels` edges + askrene bounds to topology channel aliases — one [`ClnEdge`] per directed
+/// channel, bounds defaulting to `[0, capacity]` when unlearned. Edges whose endpoints don't resolve to a topology
+/// channel are skipped. Pure (no I/O), so it's unit-testable.
+fn resolve_edges(
+    channels: Vec<ListChannelsEntry>,
+    bounds: HashMap<String, (u64, u64)>,
     network: &Network,
     aliases: &AliasMap,
-) -> Result<ChannelBeliefs, BackendError> {
-    let state = snapshot_state(http).await?;
-    Ok(beliefs_from_state(&state, network, aliases))
+) -> Vec<ClnEdge> {
+    let by_endpoints: HashMap<(&str, &str), &str> =
+        network.channels.iter().map(|(id, c)| ((c.source.as_str(), c.destination.as_str()), id.as_str())).collect();
+
+    let mut edges = Vec::with_capacity(channels.len());
+    for e in &channels {
+        let Some(capacity_msat) = e.amount_msat else {
+            continue;
+        };
+        let (Some(source), Some(destination)) = (aliases.alias_of(&e.source), aliases.alias_of(&e.destination)) else {
+            continue;
+        };
+        let Some(&channel) = by_endpoints.get(&(source.as_str(), destination.as_str())) else {
+            continue;
+        };
+        let (floor, ceiling) =
+            bounds.get(&format!("{}/{}", e.short_channel_id, e.direction)).copied().unwrap_or((0, capacity_msat));
+        edges.push(ClnEdge { channel: channel.to_string(), capacity_msat, floor, ceiling });
+    }
+    edges
+}
+
+/// Expand a captured [`ClnState`] into per-channel curves. Pure; runs post-teardown. See SPEC §8.2.
+pub fn beliefs_from_state(state: &ClnState) -> ChannelBeliefs {
+    let mut beliefs: ChannelBeliefs = HashMap::with_capacity(state.edges.len());
+    for edge in &state.edges {
+        let probabilities = linear_sweep(edge.capacity_msat, SAMPLE_COUNT)
+            .into_iter()
+            .map(|amount| ProbabilitySample {
+                amount,
+                probability: askrene_p_success(edge.floor, edge.ceiling, amount),
+            })
+            .collect();
+        beliefs.insert(edge.channel.clone(), probabilities);
+    }
+    beliefs
 }
 
 /// `P(success | amount)` under askrene's uniform-prior model over `[floor, ceiling]`.
@@ -153,6 +153,66 @@ fn key_of(c: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolve_edges_keys_by_topology_channel_alias() {
+        use maestro_types::{Channel, ChannelPolicy};
+
+        let policy = ChannelPolicy {
+            fee_base: 0,
+            fee_per_million: 0,
+            htlc_minimum: 0,
+            htlc_maximum: 0,
+            cltv_expiry_delta: 0,
+            enabled: true,
+            max_accepted_htlcs: 483,
+            max_htlc_value_in_flight: 0,
+        };
+        let channel = |id: &str, src: &str, dst: &str| Channel {
+            identifier: id.into(),
+            source: src.into(),
+            destination: dst.into(),
+            capacity: 0,
+            balance: 0,
+            forwards_count: 0,
+            closed: false,
+            policy: policy.clone(),
+            metadata: HashMap::new(),
+        };
+        let mut network = Network::default();
+        network.channels.insert("ab_f".into(), channel("ab_f", "alice", "bob"));
+        network.channels.insert("ab_b".into(), channel("ab_b", "bob", "alice"));
+
+        let aliases = AliasMap::new();
+        aliases.bind_node("alice", "pk-alice").unwrap();
+        aliases.bind_node("bob", "pk-bob").unwrap();
+
+        let channels = vec![
+            ListChannelsEntry {
+                short_channel_id: "100x1x0".into(),
+                direction: 0,
+                source: "pk-alice".into(),
+                destination: "pk-bob".into(),
+                amount_msat: Some(1_000_000),
+            },
+            ListChannelsEntry {
+                short_channel_id: "100x1x0".into(),
+                direction: 1,
+                source: "pk-bob".into(),
+                destination: "pk-alice".into(),
+                amount_msat: Some(1_000_000),
+            },
+        ];
+        let mut bounds = HashMap::new();
+        bounds.insert("100x1x0/0".to_string(), (200_000u64, 800_000u64));
+
+        let edges = resolve_edges(channels, bounds, &network, &aliases);
+        let by_channel: HashMap<&str, &ClnEdge> = edges.iter().map(|e| (e.channel.as_str(), e)).collect();
+        assert_eq!(edges.len(), 2);
+        assert_eq!(by_channel["ab_f"].capacity_msat, 1_000_000);
+        assert_eq!((by_channel["ab_f"].floor, by_channel["ab_f"].ceiling), (200_000, 800_000));
+        assert_eq!((by_channel["ab_b"].floor, by_channel["ab_b"].ceiling), (0, 1_000_000));
+    }
 
     #[test]
     fn askrene_p_success_endpoints() {

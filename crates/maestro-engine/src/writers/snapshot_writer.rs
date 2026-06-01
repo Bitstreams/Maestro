@@ -1,5 +1,6 @@
 //! Snapshot artifact writer. Per task it writes a `<task>/` directory: `topology.json` + `state/<observer>.{lnd,cln}state`
-//! live (instant, no compute), then `observers/<observer>.json` post-teardown. See SPEC §12.2 and ANALYSIS §3.
+//! live (instant, no compute), then `observers/<observer>.json` post-teardown, and finally packs it into a single
+//! `<task>.tar.gzip` archive (removing the directory). See SPEC §12.2 and ANALYSIS §3.
 
 use maestro_backend::{ChannelBeliefs, RawBeliefState};
 use maestro_types::{Implementation, Network};
@@ -42,9 +43,6 @@ pub enum EdgeBrierKind {
     Unknown,
 }
 
-/// Per-observer Brier table. Outer key observer alias, inner key channel identifier.
-pub type BrierByObserver = HashMap<String, HashMap<String, EdgeBrier>>;
-
 #[derive(Serialize)]
 struct TopologyFile<'a> {
     task: &'a str,
@@ -76,7 +74,8 @@ impl SnapshotWriter {
     }
 
     /// Write `<task>/topology.json` + `<task>/state/<observer>.{lnd,cln}state` and record the dir for the
-    /// post-teardown belief pass. Returns the relative dir name (the `GraphSnapshot` pointer). See SPEC §12.2.
+    /// post-teardown belief pass, which packs it into `<task>.tar.gzip`. Returns that archive name — the
+    /// `GraphSnapshot` pointer. See SPEC §12.2.
     pub async fn write_capture(
         &self,
         task: &str,
@@ -106,7 +105,7 @@ impl SnapshotWriter {
         .map_err(|e| io::Error::other(format!("snapshot capture write join: {e}")))??;
 
         self.pending.lock().expect("pending lock poisoned").push(task_dir);
-        Ok(task.to_string())
+        Ok(format!("{task}.tar.gzip"))
     }
 
     /// Drain the task dirs captured since the last call — the post-teardown pass's worklist.
@@ -137,6 +136,24 @@ impl SnapshotWriter {
         .map_err(|e| io::Error::other(format!("snapshot observer write join: {e}")))??;
         Ok(())
     }
+
+    /// Pack `<task_dir>/` into a sibling `<task>.tar.gzip` and remove the directory — the snapshot's final artifact.
+    /// Called once `observers/` is written (post-teardown). See SPEC §12.2.
+    pub async fn archive_task(&self, task_dir: &Path) -> io::Result<()> {
+        let task = task_dir.file_name().and_then(|s| s.to_str()).unwrap_or_default().to_string();
+        let archive_path = self.dir.join(format!("{task}.tar.gzip"));
+        let task_dir = task_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || -> io::Result<()> {
+            let file = std::fs::File::create(&archive_path)?;
+            let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut builder = tar::Builder::new(encoder);
+            builder.append_dir_all(&task, &task_dir)?;
+            builder.into_inner()?.finish()?;
+            std::fs::remove_dir_all(&task_dir)
+        })
+        .await
+        .map_err(|e| io::Error::other(format!("snapshot archive join: {e}")))?
+    }
 }
 
 #[cfg(test)]
@@ -166,13 +183,13 @@ mod tests {
                 "alice".into(),
                 raw(
                     Implementation::Lnd,
-                    "{\"edges\":[],\"mc\":[],\"params\":{\"scale_msat\":1,\"decay_time_seconds\":1},\"captured_at\":0}",
+                    "{\"edges\":[],\"params\":{\"scale_msat\":1,\"decay_time_seconds\":1},\"captured_at\":0}",
                 ),
             ),
             ("bob".into(), raw(Implementation::Cln, "{\"edges\":[],\"bounds\":{}}")),
         ];
         let rel = writer.write_capture("snap1", &empty_network(), states).await.unwrap();
-        assert_eq!(rel, "snap1");
+        assert_eq!(rel, "snap1.tar.gzip");
 
         let task_dir = dir.path().join("snap1");
         assert!(task_dir.join("topology.json").is_file());
@@ -213,5 +230,32 @@ mod tests {
         writer.write_capture("snap1", &empty_network(), vec![]).await.unwrap();
         let ts = read(&dir.path().join("snap1/topology.json"))["timestamp"].as_f64().unwrap();
         assert!(ts >= 0.05, "expected ≥ 0.05s elapsed, got {ts}");
+    }
+
+    #[tokio::test]
+    async fn archive_task_packs_and_removes_directory() {
+        let dir = tempdir().unwrap();
+        let writer = SnapshotWriter::new(dir.path(), Instant::now()).unwrap();
+        let task_dir = dir.path().join("snap1");
+        std::fs::create_dir_all(task_dir.join("state")).unwrap();
+        std::fs::create_dir_all(task_dir.join("observers")).unwrap();
+        std::fs::write(task_dir.join("topology.json"), b"{}").unwrap();
+        std::fs::write(task_dir.join("observers/alice.json"), br#"{"observer":"alice"}"#).unwrap();
+
+        writer.archive_task(&task_dir).await.unwrap();
+
+        let archive = dir.path().join("snap1.tar.gzip");
+        assert!(archive.is_file(), "tarball created");
+        assert!(!task_dir.exists(), "source directory removed");
+
+        // The archive unpacks back to the same layout under `snap1/`.
+        let decoder = flate2::read::GzDecoder::new(std::fs::File::open(&archive).unwrap());
+        let entries: Vec<String> = tar::Archive::new(decoder)
+            .entries()
+            .unwrap()
+            .map(|e| e.unwrap().path().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert!(entries.iter().any(|p| p == "snap1/topology.json"), "got {entries:?}");
+        assert!(entries.iter().any(|p| p == "snap1/observers/alice.json"), "got {entries:?}");
     }
 }

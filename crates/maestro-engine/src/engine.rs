@@ -232,7 +232,7 @@ impl Engine {
         // Beliefs are computed now, post-teardown: daemons are gone, so the snapshot's deferred per-edge expansion
         // runs with full RAM and no contention, streaming one observer at a time. See SPEC §12.2.
         if let Some(writer) = &snapshot_writer {
-            crate::beliefs::compute_pending(writer, &aliases).await;
+            crate::beliefs::compute_pending(writer).await;
         }
 
         // Drop driver.state to close the reconcile rx.

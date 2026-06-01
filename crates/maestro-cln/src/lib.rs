@@ -17,7 +17,7 @@ pub use snapshot::{ClnEdge, ClnState, beliefs_from_state, snapshot_state};
 
 use async_trait::async_trait;
 use futures::stream::{BoxStream, StreamExt};
-use maestro_backend::{AliasMap, BackendError, ChannelBeliefs, NodeBackend, RawBeliefState};
+use maestro_backend::{AliasMap, BackendError, NodeBackend, RawBeliefState};
 use maestro_types::{Close, Implementation, Network, NetworkEvent, StopMode};
 use serde::Deserialize;
 use serde_json::json;
@@ -374,12 +374,8 @@ impl NodeBackend for Cln {
         Ok(entries.into_iter().map(|e| (e.channel_id, e.balance)).collect())
     }
 
-    async fn snapshot(&self, network: &Network, aliases: &AliasMap) -> Result<ChannelBeliefs, BackendError> {
-        snapshot::compose(&self.http, network, aliases).await
-    }
-
-    async fn snapshot_state(&self) -> Result<RawBeliefState, BackendError> {
-        let state = snapshot::snapshot_state(&self.http).await?;
+    async fn snapshot_state(&self, network: &Network, aliases: &AliasMap) -> Result<RawBeliefState, BackendError> {
+        let state = snapshot::snapshot_state(&self.http, network, aliases).await?;
         let json =
             serde_json::to_string(&state).map_err(|e| BackendError::Remote(format!("serialize clnstate: {e}")))?;
         Ok(RawBeliefState { implementation: Implementation::Cln, json })

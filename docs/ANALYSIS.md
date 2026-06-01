@@ -15,7 +15,7 @@ Per run, in the **output directory**:
 └── <snapshot_task>/            # one directory per snapshot action
 ```
 
-`output.root` defaults to `./results`. Each `snapshot` action writes one **`<snapshot_task>/`** directory at the top level of the output directory — `topology.json` + `state/` live, `observers/` after teardown; see §3. `maestro.log` is `tracing` output, diagnostic, not for analysis.
+`output.root` defaults to `./results`. Each `snapshot` action writes one **`<snapshot_task>.tar.gzip`** archive at the top level of the output directory — `topology.json` + `state/` captured live, `observers/` added after teardown, then the lot packed into the archive; see §3. `maestro.log` is `tracing` output, diagnostic, not for analysis.
 
 ---
 
@@ -144,42 +144,44 @@ Typical alignment:
 jq -c 'select(.kind == "graph_snapshot") | {task, timestamp, path}' $EVENTS
 ```
 
-Then for each `task`, read `<output-dir>/<task>/` (see §3 for layout: `topology.json`, `observers/<observer>.json`, and the raw `state/` files).
+Then for each `task`, unpack `<output-dir>/<task>.tar.gzip` (see §3 for layout: `topology.json`, `observers/<observer>.json`, and the raw `state/` files).
 
 ---
 
-## 3. Snapshot directory
+## 3. Snapshot archive
 
-For each `snapshot` action, a directory `<output-dir>/<task>/`:
+For each `snapshot` action, a gzipped tarball `<output-dir>/<task>.tar.gzip` that unpacks to:
 
 ```
 <task>/
 ├── topology.json                   # ground truth at capture time
 ├── state/
-│   └── <observer>.{lnd,cln}state   # raw learned model per observer (the compact generator)
+│   └── <observer>.{lnd,cln}state   # raw learned model per observer, alias-keyed (the compact generator)
 └── observers/
     └── <observer>.json             # per-observer belief curves + Brier
 ```
 
-`topology.json` and `state/` are written live at capture (instant, no per-edge compute). `observers/` is filled **after teardown** — the engine expands each `.{lnd,cln}state` into curves and Brier-scores it then, streaming one observer at a time so memory stays bounded (SPEC §12.2). All files share `task` and `timestamp` headers from the same `Instant`.
+`topology.json` and `state/` are written live at capture (instant, no per-edge compute). `observers/` is filled **after teardown** — the engine expands each `.{lnd,cln}state` into curves and Brier-scores it then, streaming one observer at a time so memory stays bounded (SPEC §12.2). Once `observers/` is written, the whole `<task>/` directory is packed into `<task>.tar.gzip` and the directory is removed. All files share `task` and `timestamp` headers from the same `Instant`.
 
-### 3.0 Reading the directory
+### 3.0 Reading the archive
 
-Read any file directly — no unpacking:
+Unpack first, then read any file:
 
 ```bash
+tar xzf <task>.tar.gzip            # → <task>/{topology.json,state/,observers/}
 jq '.beliefs | keys | length' <task>/observers/<observer>.json
 ```
 
-In Python:
+In Python, read straight from the archive — no temp files:
 
 ```python
-import json
-doc = json.load(open(f"<task>/observers/<observer>.json"))
+import json, tarfile
+with tarfile.open(f"{task}.tar.gzip") as t:
+    doc = json.load(t.extractfile(f"{task}/observers/{observer}.json"))
 beliefs, brier = doc["beliefs"], doc["brier"]
 ```
 
-The raw `.{lnd,cln}state` files are retained, so the curves can be re-derived offline with the same ports (`maestro_lnd::beliefs_from_state` / `maestro_cln::beliefs_from_state`) without re-running the fleet — `state/` is the irreducible capture; `observers/` is derived.
+The raw `.{lnd,cln}state` files are retained inside the archive and keyed by topology channel alias, so after unpacking the curves can be re-derived offline with the same ports (`maestro_lnd::beliefs_from_state` / `maestro_cln::beliefs_from_state`) and joined straight to `topology.json` — no alias map, no re-running the fleet. `state/` is the irreducible capture; `observers/` is derived.
 
 ### 3.1 topology.json
 

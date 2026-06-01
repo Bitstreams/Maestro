@@ -18,9 +18,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use futures::stream::BoxStream;
-use maestro_backend::{
-    BackendError, BlockHash, ChannelBeliefs, NodeBackend, RawBeliefState, SettlementBackend, TransactionIdentifier,
-};
+use maestro_backend::{BackendError, BlockHash, NodeBackend, RawBeliefState, SettlementBackend, TransactionIdentifier};
 use maestro_experiment::SeedRegistry;
 use maestro_types::{Close, Implementation, Network, NetworkEvent, StopMode};
 
@@ -68,8 +66,6 @@ pub struct MockBackend {
     /// If true, the next call to `open_channel`/`close_channel`/`update_policy` returns `BackendError::Remote("forced
     /// fault")` and clears the flag.
     pub force_next_error: Arc<Mutex<bool>>,
-    /// Stub for `snapshot()`. Tests populate via `set_snapshot_response`.
-    pub snapshot_returns: Arc<Mutex<ChannelBeliefs>>,
     /// Stub for `snapshot_state()`. `None` → a valid empty CLN state. Tests populate via `set_snapshot_state`.
     pub snapshot_state_returns: Arc<Mutex<Option<RawBeliefState>>>,
     /// Stub for `local_channel_balances()`. Tests populate via `set_balances_response`.
@@ -83,7 +79,6 @@ impl MockBackend {
             calls: Arc::new(Mutex::new(BackendCalls::default())),
             open_channel_returns: Arc::new(Mutex::new(None)),
             force_next_error: Arc::new(Mutex::new(false)),
-            snapshot_returns: Arc::new(Mutex::new(ChannelBeliefs::new())),
             snapshot_state_returns: Arc::new(Mutex::new(None)),
             balances_returns: Arc::new(Mutex::new(Vec::new())),
         }
@@ -197,18 +192,17 @@ impl NodeBackend for MockBackend {
     async fn local_channel_balances(&self) -> Result<Vec<(String, u64)>, BackendError> {
         Ok(self.balances_returns.lock().unwrap().clone())
     }
-    async fn snapshot(
+    async fn snapshot_state(
         &self,
         _network: &Network,
         _aliases: &maestro_backend::AliasMap,
-    ) -> Result<ChannelBeliefs, BackendError> {
-        Ok(self.snapshot_returns.lock().unwrap().clone())
-    }
-    async fn snapshot_state(&self) -> Result<RawBeliefState, BackendError> {
-        Ok(self.snapshot_state_returns.lock().unwrap().clone().unwrap_or_else(|| RawBeliefState {
-            implementation: Implementation::Cln,
-            json: "{\"edges\":[],\"bounds\":{}}".into(),
-        }))
+    ) -> Result<RawBeliefState, BackendError> {
+        Ok(self
+            .snapshot_state_returns
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| RawBeliefState { implementation: Implementation::Cln, json: "{\"edges\":[]}".into() }))
     }
 }
 

@@ -110,13 +110,6 @@ mod tests {
         async fn local_channel_balances(&self) -> Result<Vec<(String, u64)>, BackendError> {
             Ok(Vec::new())
         }
-        async fn snapshot(
-            &self,
-            _network: &maestro_types::Network,
-            _aliases: &maestro_backend::AliasMap,
-        ) -> Result<maestro_backend::ChannelBeliefs, BackendError> {
-            Ok(maestro_backend::ChannelBeliefs::new())
-        }
     }
 
     #[test]

@@ -69,7 +69,7 @@ pub async fn handle(ctx: ActionContext, action: Snapshot, cancel: CancellationTo
             warn!(node = %alias, "Snapshot: backend not registered; skipping");
             continue;
         };
-        match backend.snapshot_state().await {
+        match backend.snapshot_state(&network, &ctx.aliases).await {
             Ok(state) => states.push((alias, state)),
             Err(e) => warn!(error = %e, node = %alias, "Snapshot: snapshot_state failed; skipping"),
         }
@@ -114,13 +114,28 @@ mod tests {
         serde_json::from_slice(&std::fs::read(path).unwrap()).expect("valid JSON")
     }
 
+    /// Extract and parse one JSON entry from a `<task>.tar.gzip` archive.
+    fn read_archived_json(archive: &Path, entry: &str) -> serde_json::Value {
+        use std::io::Read;
+        let decoder = flate2::read::GzDecoder::new(std::fs::File::open(archive).unwrap());
+        for e in tar::Archive::new(decoder).entries().unwrap() {
+            let mut e = e.unwrap();
+            if e.path().unwrap().to_string_lossy() == entry {
+                let mut body = String::new();
+                e.read_to_string(&mut body).unwrap();
+                return serde_json::from_str(&body).expect("valid JSON");
+            }
+        }
+        panic!("entry {entry} not found in {}", archive.display());
+    }
+
     async fn snapshot_all(ctx: &ActionContext) -> ActionOutcome {
         handle(ctx.clone(), Snapshot { target: NodeTarget::Keyword(TargetKeyword::All) }, CancellationToken::new())
             .await
     }
 
     #[tokio::test]
-    async fn emits_one_pointer_event_pointing_at_the_dir() {
+    async fn emits_one_pointer_event_pointing_at_the_archive() {
         let tc = build_test_ctx(Network::new(), None);
         add_test_node(&tc.ctx, "alice", "pk-alice").await;
         add_test_node(&tc.ctx, "bob", "pk-bob").await;
@@ -135,8 +150,8 @@ mod tests {
         }
         assert_eq!(pointers.len(), 1, "exactly one pointer per firing");
         let (task, path) = &pointers[0];
-        assert_eq!(path, task, "pointer path is the per-task dir name");
-        assert_eq!(path, "test");
+        assert_eq!(task, "test", "event carries the task name");
+        assert_eq!(path, "test.tar.gzip", "pointer path is the per-task archive");
     }
 
     #[tokio::test]
@@ -231,18 +246,22 @@ mod tests {
         let _bob = add_test_node(&tc.ctx, "bob", "pk-bob").await;
         let _carol = add_test_node(&tc.ctx, "carol", "pk-carol").await;
         add_test_channel(&tc.ctx, "bc_f", "bob", "carol", 1_000_000, "daemon-bc").await;
-        // Alice's askrene view: one edge bob→carol, no learned bounds → `[0, capacity]` prior.
+        // Alice's askrene view: one edge bob→carol (channel bc_f), no learned bounds → `[0, capacity]` prior.
         alice.set_snapshot_state(maestro_backend::RawBeliefState {
             implementation: Implementation::Cln,
-            json: r#"{"edges":[{"short_channel_id":"100x1x0","direction":0,"source":"pk-bob","destination":"pk-carol","amount_msat":1000000}],"bounds":{}}"#.into(),
+            json: r#"{"edges":[{"channel":"bc_f","capacity_msat":1000000,"floor":0,"ceiling":1000000}]}"#.into(),
         });
 
         handle(tc.ctx.clone(), Snapshot { target: NodeTarget::Identifier("alice".into()) }, CancellationToken::new())
             .await;
         let writer = tc.ctx.snapshot_writer.as_ref().unwrap();
-        crate::beliefs::compute_pending(writer, &tc.ctx.aliases).await;
+        crate::beliefs::compute_pending(writer).await;
 
-        let parsed = read_json(&tc.run_dir.path().join("test/observers/alice.json"));
+        // The task dir was packed into `test.tar.gzip` and removed; read the belief file back out of the archive.
+        let archive = tc.run_dir.path().join("test.tar.gzip");
+        assert!(archive.is_file(), "snapshot archived to a tarball");
+        assert!(!tc.run_dir.path().join("test").exists(), "directory removed after archiving");
+        let parsed = read_archived_json(&archive, "test/observers/alice.json");
         assert_eq!(parsed["observer"], "alice");
         assert!(parsed["beliefs"]["bc_f"].is_array(), "alice has a belief curve for bc_f");
         assert_eq!(parsed["brier"]["bc_f"]["kind"].as_str(), Some("matched"));

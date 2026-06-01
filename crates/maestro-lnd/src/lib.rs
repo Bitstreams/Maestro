@@ -19,11 +19,11 @@ mod bimodal;
 mod bolt2;
 mod http;
 mod snapshot;
-pub use snapshot::{LndEdge, LndMcPair, LndState, beliefs_from_state, snapshot_state};
+pub use snapshot::{LndEdge, LndState, beliefs_from_state, snapshot_state};
 
 use async_trait::async_trait;
 use futures::stream::{BoxStream, StreamExt};
-use maestro_backend::{AliasMap, BackendError, ChannelBeliefs, NodeBackend, RawBeliefState};
+use maestro_backend::{AliasMap, BackendError, NodeBackend, RawBeliefState};
 use maestro_types::{Close, Implementation, Network, NetworkEvent, StopMode};
 use reqwest::Method;
 use serde::Deserialize;
@@ -537,12 +537,8 @@ impl NodeBackend for Lnd {
         Ok(out)
     }
 
-    async fn snapshot(&self, network: &Network, aliases: &AliasMap) -> Result<ChannelBeliefs, BackendError> {
-        snapshot::compose(&self.http, network, aliases).await
-    }
-
-    async fn snapshot_state(&self) -> Result<RawBeliefState, BackendError> {
-        let state = snapshot::snapshot_state(&self.http).await?;
+    async fn snapshot_state(&self, network: &Network, aliases: &AliasMap) -> Result<RawBeliefState, BackendError> {
+        let state = snapshot::snapshot_state(&self.http, network, aliases).await?;
         let json =
             serde_json::to_string(&state).map_err(|e| BackendError::Remote(format!("serialize lndstate: {e}")))?;
         Ok(RawBeliefState { implementation: Implementation::Lnd, json })
@@ -601,7 +597,7 @@ fn format_canonical_txid(str_form: Option<&str>, bytes_form_b64: Option<&str>) -
     Ok(hex::encode(raw))
 }
 
-fn base64_encode(data: &[u8]) -> String {
+pub(crate) fn base64_encode(data: &[u8]) -> String {
     const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
@@ -624,7 +620,7 @@ fn base64_encode(data: &[u8]) -> String {
     out
 }
 
-fn base64_decode(s: &str) -> Option<Vec<u8>> {
+pub(crate) fn base64_decode(s: &str) -> Option<Vec<u8>> {
     const T: [i8; 256] = {
         let mut t = [-1i8; 256];
         let mut i = 0u8;

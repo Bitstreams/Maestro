@@ -151,15 +151,12 @@ pub trait NodeBackend: Send + Sync {
     /// Snapshot uses this to compose a self-consistent point-in-time view without depending on event-broadcast timing.
     async fn local_channel_balances(&self) -> Result<Vec<(String, u64)>, BackendError>;
 
-    /// One observer's view: per-directed-edge probability curves keyed by channel identifier. Every key MUST match a
-    /// key in `network.channels`; backends translate daemon-side identifiers (pubkeys, scids) via `aliases` and
-    /// `network` so the analysis layer can join directly. Sweep is the shared [`linear_sweep`] grid: `SAMPLE_COUNT`
-    /// samples across `(0, capacity)`, endpoints excluded (see [`linear_sweep`] for why).
-    async fn snapshot(&self, network: &Network, aliases: &AliasMap) -> Result<ChannelBeliefs, BackendError>;
-
-    /// Capture this observer's raw learned routing model as JSON — no per-edge compute. Default errors; non-belief
-    /// backends are skipped. See SPEC §8.2.
-    async fn snapshot_state(&self) -> Result<RawBeliefState, BackendError> {
+    /// Capture this observer's raw learned routing model as JSON — no per-edge curve compute. Backends translate
+    /// daemon-side identifiers (pubkeys, scids) to topology channel aliases via `network` and `aliases`, so the
+    /// serialized state is self-contained for offline analysis; [`ChannelBeliefs`] are expanded from it later. Default
+    /// errors; non-belief backends are skipped. See SPEC §8.2.
+    async fn snapshot_state(&self, network: &Network, aliases: &AliasMap) -> Result<RawBeliefState, BackendError> {
+        let _ = (network, aliases);
         Err(BackendError::Remote("snapshot_state not implemented for this backend".into()))
     }
 }
