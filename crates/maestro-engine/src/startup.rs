@@ -77,6 +77,9 @@ const BRING_UP_PARALLELISM: usize = 16;
 const OPEN_BATCH_SIZE: usize = 45;
 const OPEN_BATCH_SETTLE_MS: u64 = 5_000;
 
+/// Heartbeat cadence for the long, otherwise-silent bring-up phases (connect-peer, channel-open, policy push).
+const PROGRESS_LOG_INTERVAL: Duration = Duration::from_secs(15);
+
 #[allow(clippy::too_many_arguments)]
 pub async fn bring_up<F>(
     topology: &Network,
@@ -220,7 +223,16 @@ where
         let pair = if a <= b { (a.clone(), b.clone()) } else { (b.clone(), a.clone()) };
         peer_pairs.insert(pair);
     }
+    let total_pairs = peer_pairs.len();
+    info!(pairs = total_pairs, "connecting peers");
+    let mut last_progress = std::time::Instant::now();
+    let mut connected = 0usize;
     for (a, b) in peer_pairs {
+        connected += 1;
+        if last_progress.elapsed() >= PROGRESS_LOG_INTERVAL {
+            info!(connected, total = total_pairs, "connect-peer progress");
+            last_progress = std::time::Instant::now();
+        }
         let Some(backend_a) = backends.get(&a) else {
             warn!(alias = %a, "skip connect_peer: missing backend");
             continue;
@@ -239,7 +251,11 @@ where
     // Open each Lightning channel once, on the canonical side (`source < destination`). Both directional records in
     // `topology.channels` get their alias bound to the same daemon-id and a synthetic `ChannelOpened` emitted so
     // `Network::apply` keeps both Channel records around.
+    let total_channels = topology.channels.len() / 2;
+    info!(channels = total_channels, "opening channels");
     let mut opens_since_mine = 0usize;
+    let mut opened = 0usize;
+    let mut last_progress = std::time::Instant::now();
     for (channel_alias, ch) in &topology.channels {
         if ch.source >= ch.destination {
             // Reverse direction — bind + emit will happen in the canonical pass below.
@@ -302,6 +318,11 @@ where
         }
 
         opens_since_mine += 1;
+        opened += 1;
+        if last_progress.elapsed() >= PROGRESS_LOG_INTERVAL {
+            info!(opened, total = total_channels, "channel-open progress");
+            last_progress = std::time::Instant::now();
+        }
         if opens_since_mine == OPEN_BATCH_SIZE {
             opens_since_mine = 0;
             settlement.mine_blocks(confirmation_blocks, None).await.map_err(StartupError::Mine)?;
@@ -316,7 +337,15 @@ where
 
     // Per-channel policy. Skip CLN-incompatible fields (cltv/enabled) for CLN sources — otherwise `setchannel` returns
     // Remote.
+    info!(channels = topology.channels.len(), "applying channel policies");
+    let mut last_progress = std::time::Instant::now();
+    let mut applied = 0usize;
     for (channel_alias, ch) in &topology.channels {
+        applied += 1;
+        if last_progress.elapsed() >= PROGRESS_LOG_INTERVAL {
+            info!(applied, total = topology.channels.len(), "policy-push progress");
+            last_progress = std::time::Instant::now();
+        }
         let Some(backend) = backends.get(&ch.source) else {
             continue;
         };
