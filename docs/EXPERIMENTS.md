@@ -380,7 +380,7 @@ Consequence: if you're A/B-testing a single parameter, change only that paramete
 Use `--dry-run` to validate experiment + topology and exit without touching Docker:
 
 ```bash
-cargo run --release --bin maestro -- \
+cargo run --release --bin maestro -- conduct \
   --experiment experiments/my_experiment.yaml \
   --dry-run
 ```

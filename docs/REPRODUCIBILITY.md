@@ -103,7 +103,7 @@ docker tag elementsproject/lightningd@sha256:<...> elementsproject/lightningd:re
 docker tag lightninglabs/lnd@sha256:<...>          lightninglabs/lnd:reproduce
 
 # 3. Re-run with the recorded flags
-cargo run --release --bin maestro -- \
+cargo run --release --bin maestro -- conduct \
     --experiment <experiment_file> \
     --max-duration 4h \
     --confirmation-blocks 6 \

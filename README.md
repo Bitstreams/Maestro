@@ -35,13 +35,13 @@ lightninglabs/lnd:v0.20.1-beta
 Validate an experiment without spinning anything up:
 
 ```
-cargo run --release --bin maestro -- --experiment tiny_experiment.yaml --dry-run
+cargo run --release --bin maestro -- conduct --experiment tiny_experiment.yaml --dry-run
 ```
 
 Run for real with a wall-clock cap:
 
 ```
-cargo run --release --bin maestro -- \
+cargo run --release --bin maestro -- conduct \
     --experiment tiny_experiment.yaml \
     --max-duration 15m
 ```
@@ -203,7 +203,7 @@ Sweep is linear-uniform: 100 samples evenly spaced across `(0, capacity)`, i.e. 
 ```
 cargo build --workspace
 cargo test --workspace
-cargo run --bin maestro -- --experiment tiny_experiment.yaml --dry-run
+cargo run --bin maestro -- conduct --experiment tiny_experiment.yaml --dry-run
 ```
 
 Code style: prefer terse, voice-bearing comments over verbose tutorials. Field names describe the value; units live in docstrings or the crate-level "money is msat" convention (the field `htlc_minimum` is msat, not `htlc_minimum_msat`).
