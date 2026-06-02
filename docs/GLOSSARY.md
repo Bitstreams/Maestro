@@ -78,7 +78,7 @@ Definitions for vocabulary used in the SPEC and the other docs. Grouped by famil
 
 **reconcile / reconciliation.** Recovery mechanism for broadcast lag. When the state task sees `RecvError::Lagged`, it asks every backend to re-emit absolute `BalanceSet` events per channel. SPEC §11.4.
 
-**factory.** The engine-side abstraction that provisions/decommissions containerized daemons. `provision`, `graceful_stop`, `crash`, `decommission` are its surface.
+**factory.** The engine-side abstraction that creates, resumes, stops, and destroys containerized daemons. Its surface: `provision` (create), `start` (resume a kept container), `graceful_stop` and `crash` (stop/kill but keep the container + volume), `decommission` (remove container + volume).
 
 **master cancellation.** The top-level `CancellationToken` cascaded into every per-task token. Tripped by `--max-duration` or engine shutdown. SPEC §10.4.
 

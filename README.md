@@ -89,7 +89,7 @@ run:
 | `wait`              | Sleep, honoring cancellation. | `duration` | — |
 | `add_node`          | Provision a new node at runtime. | `identifier`, `implementation` | — |
 | `remove_node`       | Decommission a node (container removed). | `target` | — |
-| `start_node`        | Bring a stopped node back up (volume preserved). | `target` | — |
+| `start_node`        | Resume a stopped node — its container is kept and restarted. | `target` | — |
 | `stop_node`         | `graceful` = daemon RPC stop; `crash` = SIGKILL the container. | `target` | `mode` |
 | `open_channel`      | Open a channel between two aliases. | `source`, `destination`, `capacity` | — |
 | `close_channel`     | `cooperative` = mutual close; `unilateral` = force-close. | `identifier` | `kind` |

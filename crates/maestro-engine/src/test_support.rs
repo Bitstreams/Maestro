@@ -327,6 +327,15 @@ impl NodeFactory for MockFactory {
         *self.provision_counts.lock().unwrap().entry(alias.into()).or_insert(0) += 1;
         Ok(Arc::new(backend))
     }
+    async fn start(
+        &self,
+        alias: &str,
+        implementation: Implementation,
+    ) -> Result<DynBackend, Box<dyn std::error::Error + Send + Sync>> {
+        // Mock: resuming a stopped node is observationally identical to provisioning — the cached backend preserves
+        // identity (same public_key, same recorded calls) — so delegate.
+        self.provision(alias, implementation).await
+    }
     async fn graceful_stop(&self, alias: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         self.graceful_stopped.lock().unwrap().push(alias.into());
         Ok(())

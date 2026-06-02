@@ -1,7 +1,7 @@
 //! Routes [`NodeFactory`] calls by `Implementation`.
 //!
-//! `provision` picks the factory matching the requested implementation and records the alias's ownership. Lifecycle
-//! ops (`graceful_stop`, `decommission`, `crash`) look up that ownership and call only the owning factory.
+//! `provision` and `start` pick the factory matching the requested implementation and record the alias's ownership.
+//! Lifecycle ops (`graceful_stop`, `decommission`, `crash`) look up that ownership and call only the owning factory.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -47,6 +47,23 @@ impl NodeFactory for FactoryRouter {
             .get(&implementation)
             .ok_or_else(|| Box::new(RouterError::NoFactory(implementation)) as Box<_>)?;
         let backend = factory.provision(alias, implementation).await?;
+        if let Ok(mut o) = self.ownership.lock() {
+            o.insert(alias.into(), implementation);
+        }
+        Ok(backend)
+    }
+
+    async fn start(
+        &self,
+        alias: &str,
+        implementation: Implementation,
+    ) -> Result<DynBackend, Box<dyn std::error::Error + Send + Sync>> {
+        let factory = self
+            .factories
+            .get(&implementation)
+            .ok_or_else(|| Box::new(RouterError::NoFactory(implementation)) as Box<_>)?;
+        // `start` may fall back to a fresh provision internally, so (re)record ownership either way.
+        let backend = factory.start(alias, implementation).await?;
         if let Ok(mut o) = self.ownership.lock() {
             o.insert(alias.into(), implementation);
         }

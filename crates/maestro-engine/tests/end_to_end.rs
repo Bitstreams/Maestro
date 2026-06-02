@@ -29,6 +29,13 @@ impl NodeFactory for StubFactory {
     ) -> Result<DynBackend, Box<dyn std::error::Error + Send + Sync>> {
         Ok(Arc::new(StubBackend { public_key: format!("pk-{alias}") }))
     }
+    async fn start(
+        &self,
+        alias: &str,
+        implementation: Implementation,
+    ) -> Result<DynBackend, Box<dyn std::error::Error + Send + Sync>> {
+        self.provision(alias, implementation).await
+    }
     async fn graceful_stop(&self, _alias: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Ok(())
     }

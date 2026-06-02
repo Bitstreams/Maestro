@@ -622,7 +622,7 @@ For each resolved target:
 struct StartNode { target: NodeTarget }
 ```
 
-For each resolved target that is not currently registered: `factory.provision(alias, implementation)` with the implementation from `Network.nodes[alias]`. The container's volume from a prior `StopNode` is preserved by the factory; the daemon resumes from the same chain state.
+For each resolved target that is not currently registered: `factory.start(alias, implementation)` with the implementation from `Network.nodes[alias]`. `start` resumes the node's existing container — kept (stopped) by a prior `StopNode` — via `docker start`, waits for its readiness probe, and reconnects the backend, so the daemon resumes from the same on-disk state. If no container exists for the alias (never added, or removed by `RemoveNode`), `start` falls back to `provision`. On success, the alias is re-bound to its (stable) public key and `NodeCameOnline { observer: alias, node: alias }` is emitted.
 
 ### 7.7 StopNode
 
@@ -635,10 +635,10 @@ struct StopNode {
 
 For each resolved target:
 
-- `Graceful`: `backend.stop(Graceful)` (daemon RPC stop). On success, `factory.graceful_stop(alias)` (remove container, preserve volume).
-- `Crash`: `backend.stop(Crash)` returns `BackendError::Remote`; the engine calls `factory.crash(alias)` (SIGKILL the container). Peers observe TCP timeout.
+- `Graceful`: `backend.stop(Graceful)` (daemon RPC stop), then `factory.graceful_stop(alias)` — **stop** the container but keep it and its volume, so a later `StartNode` resumes the same node.
+- `Crash`: `backend.stop(Crash)` returns `BackendError::Remote`; the engine calls `factory.crash(alias)` — SIGKILL the container but keep it (and its volume). Peers observe TCP timeout.
 
-The backend handle is removed from the registry after stop.
+The backend handle is removed from the registry after stop, and `NodeWentOffline { observer: alias, node: alias }` is emitted. The container is **not** removed — only `RemoveNode` (decommission) destroys it and its volume.
 
 ### 7.8 OpenChannel
 
@@ -1096,8 +1096,9 @@ Disagreements between this spec and the current code. Each should be resolved by
 | # | Spec says | Code does |
 |---|---|---|
 | 1 | `PolicyChanged` is in the event enum and may be emitted by backends. | No backend subscribes to gossip `channel_update`; no backend emits `PolicyChanged`. Engine does not synthesize it on `SetChannelPolicy` either. |
-| 2 | `NodeWentOffline` / `NodeCameOnline` are part of the event model. | Only `RemoveNode` produces `NodeWentOffline`; `StopNode` does not. `NodeCameOnline` is never emitted. |
-| 3 | `update_policy` accepts six options per the trait contract. | CLN backend returns `BackendError::Remote` on `Some` for `cltv_expiry_delta` or `enabled`. LND backend silently drops `enabled`. |
-| 4 | Reconciliation restores absolute truth across all live state. | Reconciliation re-emits `BalanceSet` only. In-flight HTLC tracker state on LND is best-effort and not reconciled. |
-| 5 | `ChannelBeliefs` is keyed by user alias. | True at the public boundary; intermediate stages in some backends key by daemon identifier before translation. Spec leaves this implementation-defined. |
+| 2 | `update_policy` accepts six options per the trait contract. | CLN backend returns `BackendError::Remote` on `Some` for `cltv_expiry_delta` or `enabled`. LND backend silently drops `enabled`. |
+| 3 | Reconciliation restores absolute truth across all live state. | Reconciliation re-emits `BalanceSet` only. In-flight HTLC tracker state on LND is best-effort and not reconciled. |
+| 4 | `ChannelBeliefs` is keyed by user alias. | True at the public boundary; intermediate stages in some backends key by daemon identifier before translation. Spec leaves this implementation-defined. |
+
+(Resolved: `NodeWentOffline`/`NodeCameOnline` are now emitted as the model intends — `RemoveNode` and `StopNode` emit `NodeWentOffline`, `StartNode` emits `NodeCameOnline`; see §7.5–7.7.)
 | 6 | `BalanceDelta` payload is `{observer, channel, delta}`. | CLN-emitted `balance_delta` events also carry an `event_identifier` (backend-side dedup key, format `cln-cm-<channel>-untagged-<timestamp>`). Either the field becomes part of the contract or it's stripped at the writer-pump boundary. |

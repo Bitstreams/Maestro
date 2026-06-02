@@ -659,6 +659,13 @@ mod tests {
                 }
                 Ok(Arc::new(b))
             }
+            async fn start(
+                &self,
+                alias: &str,
+                implementation: maestro_types::Implementation,
+            ) -> Result<crate::backends::DynBackend, Box<dyn std::error::Error + Send + Sync>> {
+                self.provision(alias, implementation).await
+            }
             async fn graceful_stop(&self, _: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 Ok(())
             }

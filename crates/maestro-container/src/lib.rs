@@ -123,7 +123,9 @@ pub struct ExecOutput {
     pub stderr: String,
 }
 
-/// Handle to a running container. Drop does NOT stop — call `stop` + `remove`.
+/// Handle to a running container. Drop does NOT stop — call `stop` + `remove`. `Clone` is cheap (bollard's `Docker`
+/// is `Arc`-backed) so lifecycle ops can act on the container without holding the factory registry lock across an await.
+#[derive(Clone)]
 pub struct Container {
     docker: Docker,
     pub identifier: String,
@@ -136,6 +138,18 @@ impl Container {
         let opts = timeout.map(|d| StopContainerOptions { t: d.as_secs() as i64 });
         self.docker.stop_container(&self.identifier, opts).await.map_err(ContainerError::Stop)?;
         info!(container = %self.name, "stopped");
+        Ok(())
+    }
+
+    /// Start a previously-created container (e.g. one that was `stop`ped) by id. Mirrors the start step in `launch`;
+    /// Docker preserves the original mounts, anonymous volumes, ports, and command. Used to resume a node without
+    /// re-provisioning a fresh container.
+    pub async fn start(&self) -> Result<(), ContainerError> {
+        self.docker
+            .start_container(&self.identifier, None::<StartContainerOptions<String>>)
+            .await
+            .map_err(ContainerError::Start)?;
+        info!(container = %self.name, "started");
         Ok(())
     }
 
@@ -201,6 +215,12 @@ impl Container {
         let exit_code = inspect.exit_code.unwrap_or(-1);
 
         Ok(ExecOutput { exit_code, stdout, stderr })
+    }
+
+    /// Re-run a readiness probe against an already-running container — used after [`Container::start`] to wait for the
+    /// daemon to come back up before reconnecting a client.
+    pub async fn await_ready(&self, probe: &ReadinessProbe) -> Result<(), ContainerError> {
+        run_readiness_probe(self, probe).await
     }
 }
 

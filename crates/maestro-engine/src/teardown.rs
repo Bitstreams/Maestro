@@ -79,6 +79,13 @@ mod tests {
             ) -> Result<DynBackend, Box<dyn std::error::Error + Send + Sync>> {
                 unreachable!()
             }
+            async fn start(
+                &self,
+                _: &str,
+                _: maestro_types::Implementation,
+            ) -> Result<DynBackend, Box<dyn std::error::Error + Send + Sync>> {
+                unreachable!()
+            }
             async fn graceful_stop(&self, _: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 Ok(())
             }

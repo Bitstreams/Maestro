@@ -1,5 +1,5 @@
-//! `NodeFactory` for LND. One container + work dir per node; reads `tls.cert` and `admin.macaroon` after `lncli
-//! getinfo` becomes ready, then builds an `Lnd` client via `new_with_creds`.
+//! `NodeFactory` for LND. One container + work dir per node; `provision` reads `tls.cert` and `admin.macaroon` from
+//! the data dir after `lncli getinfo` becomes ready, then builds an `Lnd` client from those paths.
 //!
 //! Multi-LND on host net works only because the readiness probe pins `--rpcserver` per container — otherwise every LND
 //! past the first dials the first's gRPC and rejects the cert.
@@ -10,6 +10,9 @@
 //! loadable by the LndClient on the host and the volume cleanable at decommission.
 //!
 //! `--noseedbackup` lets lnd auto-init the wallet (fine for regtest); without it, lnd blocks on `lncli create`.
+//!
+//! Lifecycle: `start` resumes a stopped container (`docker start` + readiness + re-read creds); `graceful_stop`/`crash`
+//! stop/kill but KEEP the container + work dir so `start` can resume; `decommission` removes the container + work dir.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -92,6 +95,36 @@ impl LndFactory {
     /// `None` for unknown alias (CLN or unprovisioned).
     pub fn p2p_port_for(&self, alias: &str) -> Option<u16> {
         self.p2p_ports.lock().ok()?.get(alias).copied()
+    }
+
+    /// Build the `Lnd` client config from the (persistent) bind-mounted cred paths. Shared by `provision` and `start`.
+    fn lnd_config(&self, alias: &str, rest_port: u16) -> LndConfig {
+        let node_dir = self.work_root.join(alias);
+        LndConfig {
+            tls_cert_path: node_dir.join("tls.cert"),
+            macaroon_path: node_dir.join("data/chain/bitcoin/regtest/admin.macaroon"),
+            base_url: format!("https://127.0.0.1:{rest_port}"),
+            // Generous: a single open can stall on post-mine bitcoind contention at scale (see SPEC §10.3).
+            timeout: Duration::from_secs(120),
+            observer: alias.to_string(),
+            event_buffer: 256,
+        }
+    }
+
+    /// The readiness probe (`lncli getinfo`, `--rpcserver` pinned per node), reused by launch and resume.
+    fn lnd_readiness(grpc_port: u16) -> ReadinessProbe {
+        ReadinessProbe {
+            // Pin --rpcserver per node; lncli's default 10009 collides across multi-LND on host net (wrong cert →
+            // ECDSA fail).
+            command: vec![
+                "lncli".into(),
+                format!("--rpcserver=localhost:{grpc_port}"),
+                "--network=regtest".into(),
+                "getinfo".into(),
+            ],
+            interval: Duration::from_secs(1),
+            timeout: Duration::from_secs(180),
+        }
     }
 }
 
@@ -180,18 +213,7 @@ bitcoind.zmqpubrawtx=tcp://127.0.0.1:{zmq_tx}
                 PortMapping { container_port: grpc_port, host_port: grpc_port, protocol: PortProtocol::Tcp },
                 PortMapping { container_port: p2p_port, host_port: p2p_port, protocol: PortProtocol::Tcp },
             ],
-            readiness: Some(ReadinessProbe {
-                // Pin --rpcserver per node; lncli's default 10009 collides across multi-LND on host net (wrong cert →
-                // ECDSA fail).
-                command: vec![
-                    "lncli".into(),
-                    format!("--rpcserver=localhost:{grpc_port}"),
-                    "--network=regtest".into(),
-                    "getinfo".into(),
-                ],
-                interval: Duration::from_secs(1),
-                timeout: Duration::from_secs(180),
-            }),
+            readiness: Some(Self::lnd_readiness(grpc_port)),
             network_mode: Some("host".into()),
         };
         info!(name = %spec.name, %rest_port, %grpc_port, %p2p_port, "launching LND container");
@@ -204,36 +226,50 @@ bitcoind.zmqpubrawtx=tcp://127.0.0.1:{zmq_tx}
         // it. Chown the data dir to the host uid:gid via docker exec so the macaroon and TLS cert are loadable
         // by the LndClient on the host, and the volume can be cleaned up at decommission time.
         chown_data_dir_to_host(&container, "/root/.lnd").await?;
-        let tls_path = node_dir.join("tls.cert");
-        let macaroon_path = node_dir.join("data/chain/bitcoin/regtest/admin.macaroon");
 
-        let config = LndConfig {
-            tls_cert_path: tls_path,
-            macaroon_path,
-            base_url: format!("https://127.0.0.1:{rest_port}"),
-            // Generous: a single open can stall on post-mine bitcoind contention at scale (see SPEC §10.3).
-            timeout: Duration::from_secs(120),
-            observer: alias.to_string(),
-            event_buffer: 256,
-        };
-        let lnd = Lnd::new(config).map_err(LndFactoryError::Client)?;
-
+        // Keep the container so a later `start` resumes this node; creds are re-read from the (persistent) data dir.
         self.containers.lock().await.insert(alias.to_string(), NodeHandle { container });
 
+        let lnd = Lnd::new(self.lnd_config(alias, rest_port)).map_err(LndFactoryError::Client)?;
+        Ok(Arc::new(lnd))
+    }
+
+    async fn start(
+        &self,
+        alias: &str,
+        implementation: Implementation,
+    ) -> Result<DynBackend, Box<dyn std::error::Error + Send + Sync>> {
+        if implementation != Implementation::Lnd {
+            return Err(Box::new(LndFactoryError::WrongImpl(implementation)));
+        }
+        // Resume the kept (stopped) container if we have one; otherwise this is a first start → provision fresh.
+        let container = self.containers.lock().await.get(alias).map(|h| h.container.clone());
+        let Some(container) = container else {
+            return self.provision(alias, implementation).await;
+        };
+        let ports = {
+            let rest = self.rest_ports.lock().expect("rest_ports poisoned").get(alias).copied();
+            let grpc = self.grpc_ports.lock().expect("grpc_ports poisoned").get(alias).copied();
+            rest.zip(grpc)
+        };
+        let Some((rest_port, grpc_port)) = ports else {
+            return self.provision(alias, implementation).await;
+        };
+        info!(alias, "LND start: resuming stopped container");
+        container.start().await.map_err(LndFactoryError::Container)?;
+        container.await_ready(&Self::lnd_readiness(grpc_port)).await.map_err(LndFactoryError::Container)?;
+        let lnd = Lnd::new(self.lnd_config(alias, rest_port)).map_err(LndFactoryError::Client)?;
         Ok(Arc::new(lnd))
     }
 
     async fn graceful_stop(&self, alias: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        // Daemon-side stop (`backend.stop(Graceful)` -> POST /v1/stop) has already been issued; the container will exit
-        // on its own. We just clean up the artifact. Volume preserved for a future provision().
-        let mut g = self.containers.lock().await;
-        if let Some(handle) = g.remove(alias) {
-            if let Err(e) = handle.container.stop(Some(Duration::from_secs(10))).await {
-                warn!(error = %e, alias, "LND graceful_stop: container.stop returned (often benign if daemon already exited)");
-            }
-            if let Err(e) = handle.container.remove().await {
-                warn!(error = %e, alias, "LND graceful_stop: container.remove failed");
-            }
+        // Caller already issued `backend.stop(Graceful)`. Stop the container but KEEP it (and its volume/handle) so a
+        // later `start` resumes the same node. Clone out of the lock so the await doesn't block other ops.
+        let container = self.containers.lock().await.get(alias).map(|h| h.container.clone());
+        if let Some(c) = container
+            && let Err(e) = c.stop(Some(Duration::from_secs(10))).await
+        {
+            warn!(error = %e, alias, "LND graceful_stop: container.stop returned (often benign if daemon already exited)");
         }
         Ok(())
     }
@@ -257,17 +293,16 @@ bitcoind.zmqpubrawtx=tcp://127.0.0.1:{zmq_tx}
     }
 
     async fn crash(&self, alias: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let mut g = self.containers.lock().await;
-        match g.remove(alias) {
-            Some(handle) => {
-                if let Err(e) = handle.container.kill().await {
+        // SIGKILL but KEEP the container (and its volume/handle) so a later `start` can recover from its DB.
+        let container = self.containers.lock().await.get(alias).map(|h| h.container.clone());
+        match container {
+            Some(c) => {
+                if let Err(e) = c.kill().await {
                     warn!(error = %e, alias, "LND kill failed");
                     return Err(Box::new(LndFactoryError::Container(e)));
                 }
             }
-            _ => {
-                warn!(alias, "LND crash: no container registered");
-            }
+            None => warn!(alias, "LND crash: no container registered"),
         }
         Ok(())
     }

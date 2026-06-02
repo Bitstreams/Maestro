@@ -19,22 +19,30 @@ use crate::targets::resolve_nodes;
 
 #[async_trait]
 pub trait NodeFactory: Send + Sync {
-    /// Container + daemon + backend. Reuses an existing volume dir if one survives from a prior stop, preserving node
-    /// identity.
+    /// AddNode: create a fresh container + daemon + backend for a node that doesn't exist yet. Node state lives in the
+    /// container's data volume, which persists across stop/start.
     async fn provision(
         &self,
         alias: &str,
         implementation: Implementation,
     ) -> Result<DynBackend, Box<dyn std::error::Error + Send + Sync>>;
 
-    /// Removes the container, keeps the volume so `provision` can resume. Idempotent. Caller stops the daemon first via
-    /// `backend.stop(Graceful)`.
+    /// StartNode: resume a previously-stopped node by starting its existing container and reconnecting the backend.
+    /// Falls back to `provision` if no container exists for the alias (never added, or decommissioned).
+    async fn start(
+        &self,
+        alias: &str,
+        implementation: Implementation,
+    ) -> Result<DynBackend, Box<dyn std::error::Error + Send + Sync>>;
+
+    /// StopNode (graceful): stop the daemon's container but KEEP it (and its volume) so `start` can resume. Caller
+    /// stops the daemon first via `backend.stop(Graceful)`. Idempotent.
     async fn graceful_stop(&self, alias: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
-    /// Removes container AND volume. Idempotent.
+    /// RemoveNode: remove the container AND its volume — the node ceases to exist. Idempotent.
     async fn decommission(&self, alias: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
-    /// SIGKILL for `StopMode::Crash`. Volume left as-is (likely needs recovery on next start).
+    /// StopNode (crash): SIGKILL the container but KEEP it (and its volume) so `start` can recover. Idempotent.
     async fn crash(&self, alias: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
 }
 
@@ -141,8 +149,8 @@ pub async fn handle_start_node(ctx: ActionContext, action: StartNode, cancel: Ca
             debug!(node = %alias, "StartNode: already running");
             continue;
         }
-        debug!(node = %alias, ?implementation, "StartNode: re-provisioning");
-        match f.provision(&alias, implementation).await {
+        debug!(node = %alias, ?implementation, "StartNode: starting");
+        match f.start(&alias, implementation).await {
             Ok(backend) => {
                 // Re-bind alias if public_key is reachable. The public_key should be stable across restarts (same
                 // volume dir).
@@ -204,7 +212,7 @@ pub async fn handle_stop_node(ctx: ActionContext, action: StopNode, cancel: Canc
                 if let Err(e) = f.graceful_stop(&alias).await {
                     warn!(error = %e, node = %alias, "StopNode graceful: factory.graceful_stop failed");
                 }
-                debug!(node = %alias, "StopNode (graceful): daemon stopped, container removed, volume preserved");
+                debug!(node = %alias, "StopNode (graceful): daemon stopped, container kept (stopped) for a future start");
             }
             StopMode::Crash => {
                 // SIGKILL straight to the container — no RPC, no clean shutdown. The backend (if any) is just dropped.

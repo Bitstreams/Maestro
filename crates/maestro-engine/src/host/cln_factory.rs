@@ -4,10 +4,12 @@
 //! `cln-grpc` is disabled — multiple CLN nodes would collide on its fixed port 9736 and we use CLNRest exclusively
 //! anyway.
 //!
-//! Per node: alloc ports → write config → launch (mount work dir as `/root/.lightning`) → wait `lightning-cli getinfo`
-//! → `createrune` via exec → build `Cln` client.
+//! Per node, `provision`: alloc ports → write config → launch (mount work dir as `/root/.lightning`) → wait
+//! `lightning-cli getinfo` → `createrune` via exec → build `Cln` client.
 //!
-//! Decommission stops+removes the container; the work dir stays on disk for inspection.
+//! Lifecycle: `start` resumes a stopped container (`docker start` + readiness + reconnect, reusing the kept rune);
+//! `graceful_stop`/`crash` stop/kill but KEEP the container + work dir so `start` can resume; `decommission` removes
+//! the container and the work dir.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -45,6 +47,8 @@ pub enum ClnFactoryError {
 
 struct NodeHandle {
     container: Container,
+    /// CLNRest rune minted at provision; reused by `start` so a resumed node doesn't mint a fresh rune every restart.
+    rune: String,
 }
 
 pub struct ClnFactory {
@@ -82,6 +86,27 @@ impl ClnFactory {
     /// `None` for unknown alias (LND or unprovisioned). Sync mutex; no async.
     pub fn p2p_port_for(&self, alias: &str) -> Option<u16> {
         self.p2p_ports.lock().ok()?.get(alias).copied()
+    }
+
+    /// Build the `Cln` client config. Shared by `provision` and `start` so reconnect stays identical to first connect.
+    fn cln_config(&self, alias: &str, rest_port: u16, rune: String) -> ClnConfig {
+        ClnConfig {
+            rune,
+            base_url: format!("http://127.0.0.1:{rest_port}"),
+            // Generous: a single open can stall on post-mine bitcoind contention at scale (see SPEC §10.3).
+            timeout: Duration::from_secs(120),
+            observer: alias.to_string(),
+            event_buffer: 256,
+        }
+    }
+
+    /// The readiness probe (`lightning-cli getinfo`), reused by `provision`'s launch and `start`'s resume.
+    fn cln_readiness() -> ReadinessProbe {
+        ReadinessProbe {
+            command: vec!["lightning-cli".into(), "--regtest".into(), "getinfo".into()],
+            interval: Duration::from_millis(500),
+            timeout: Duration::from_secs(120),
+        }
     }
 }
 
@@ -155,11 +180,7 @@ log-level=info
                 PortMapping { container_port: rest_port, host_port: rest_port, protocol: PortProtocol::Tcp },
                 PortMapping { container_port: p2p_port, host_port: p2p_port, protocol: PortProtocol::Tcp },
             ],
-            readiness: Some(ReadinessProbe {
-                command: vec!["lightning-cli".into(), "--regtest".into(), "getinfo".into()],
-                interval: Duration::from_millis(500),
-                timeout: Duration::from_secs(120),
-            }),
+            readiness: Some(Self::cln_readiness()),
             network_mode: Some("host".into()),
         };
         info!(name = %spec.name, %rest_port, %p2p_port, "launching CLN container");
@@ -185,32 +206,47 @@ log-level=info
             .ok_or_else(|| ClnFactoryError::Rune(format!("could not parse rune from: {}", exec_out.stdout)))?;
         info!(alias, "CLN rune created");
 
-        let config = ClnConfig {
-            rune,
-            base_url: format!("http://127.0.0.1:{rest_port}"),
-            // Generous: a single open can stall on post-mine bitcoind contention at scale (see SPEC §10.3).
-            timeout: Duration::from_secs(120),
-            observer: alias.to_string(),
-            event_buffer: 256,
+        // Keep the container + rune so a later `start` resumes this node without minting a new rune.
+        self.containers.lock().await.insert(alias.to_string(), NodeHandle { container, rune: rune.clone() });
+
+        let cln = Cln::new(self.cln_config(alias, rest_port, rune)).map_err(ClnFactoryError::Client)?;
+        Ok(Arc::new(cln))
+    }
+
+    async fn start(
+        &self,
+        alias: &str,
+        implementation: Implementation,
+    ) -> Result<DynBackend, Box<dyn std::error::Error + Send + Sync>> {
+        if implementation != Implementation::Cln {
+            return Err(Box::new(ClnFactoryError::WrongImpl(implementation)));
+        }
+        // Resume the kept (stopped) container if we have one; otherwise this is a first start → provision fresh.
+        let resume = {
+            let g = self.containers.lock().await;
+            g.get(alias).map(|h| (h.container.clone(), h.rune.clone()))
         };
-        let cln = Cln::new(config).map_err(ClnFactoryError::Client)?;
-
-        self.containers.lock().await.insert(alias.to_string(), NodeHandle { container });
-
+        let Some((container, rune)) = resume else {
+            return self.provision(alias, implementation).await;
+        };
+        let Some(rest_port) = self.rest_ports.lock().expect("rest_ports poisoned").get(alias).copied() else {
+            return self.provision(alias, implementation).await;
+        };
+        info!(alias, "CLN start: resuming stopped container");
+        container.start().await.map_err(ClnFactoryError::Container)?;
+        container.await_ready(&Self::cln_readiness()).await.map_err(ClnFactoryError::Container)?;
+        let cln = Cln::new(self.cln_config(alias, rest_port, rune)).map_err(ClnFactoryError::Client)?;
         Ok(Arc::new(cln))
     }
 
     async fn graceful_stop(&self, alias: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        // Caller has already issued `backend.stop(Graceful)`; remove the container artifact. Volume dir stays for
-        // `provision` to resume.
-        let mut g = self.containers.lock().await;
-        if let Some(handle) = g.remove(alias) {
-            if let Err(e) = handle.container.stop(Some(Duration::from_secs(10))).await {
-                warn!(error = %e, alias, "CLN graceful_stop: container.stop returned (often benign if daemon already exited)");
-            }
-            if let Err(e) = handle.container.remove().await {
-                warn!(error = %e, alias, "CLN graceful_stop: container.remove failed");
-            }
+        // Caller already issued `backend.stop(Graceful)`. Stop the container but KEEP it (and its volume/handle) so a
+        // later `start` resumes the same node. Clone out of the lock so the stop's await doesn't block other ops.
+        let container = self.containers.lock().await.get(alias).map(|h| h.container.clone());
+        if let Some(c) = container
+            && let Err(e) = c.stop(Some(Duration::from_secs(10))).await
+        {
+            warn!(error = %e, alias, "CLN graceful_stop: container.stop returned (often benign if daemon already exited)");
         }
         Ok(())
     }
@@ -234,17 +270,16 @@ log-level=info
     }
 
     async fn crash(&self, alias: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let mut g = self.containers.lock().await;
-        match g.remove(alias) {
-            Some(handle) => {
-                if let Err(e) = handle.container.kill().await {
+        // SIGKILL but KEEP the container (and its volume/handle) so a later `start` can recover from its DB.
+        let container = self.containers.lock().await.get(alias).map(|h| h.container.clone());
+        match container {
+            Some(c) => {
+                if let Err(e) = c.kill().await {
                     warn!(error = %e, alias, "CLN kill failed");
                     return Err(Box::new(ClnFactoryError::Container(e)));
                 }
             }
-            _ => {
-                warn!(alias, "CLN crash: no container registered");
-            }
+            None => warn!(alias, "CLN crash: no container registered"),
         }
         Ok(())
     }

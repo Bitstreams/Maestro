@@ -53,7 +53,8 @@ Catalog of what each `kind` means in research terms, not how it's produced. Prod
 | `invoice_created` | Precedes the attempt. Indicates the destination minted an invoice for that attempt. |
 | `payment_failed.reason` | Free-text, backend-specific string. Not a closed enum. Categorize by substring match. |
 | `payment_settled.amount` | Settled amount, **not** amount + fees. Fees from `pay_invoice` are dropped at the event boundary; the trait return is the only source. |
-| `node_went_offline` | Emitted only on `remove_node`, not `stop_node`. Don't read it as "the daemon is down." |
+| `node_went_offline` | Emitted on `stop_node` (both modes) and `remove_node` — the node's container was stopped, killed, or removed. A real outage window. |
+| `node_came_online` | Emitted on `start_node`, once the resumed daemon passes its readiness probe. Pairs with `node_went_offline` to bracket a stop→start outage. |
 | `graph_snapshot` | Pointer record: `{task, path}` where `path` is the `<task>` directory (relative to the output directory). Use to align Brier results with the events timeline. |
 
 ### 2.2 Common aggregates
