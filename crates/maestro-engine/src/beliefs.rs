@@ -4,11 +4,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use maestro_backend::{ChannelBeliefs, ProbabilitySample, SAMPLE_COUNT, linear_sweep};
 use maestro_types::{Channel, Network};
 use serde::Deserialize;
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::graph_distance::Adjacency;
 use crate::writers::snapshot_writer::{EdgeBrier, EdgeBrierKind, SnapshotWriter};
@@ -20,6 +21,9 @@ struct TopologyFile {
     topology: Network,
 }
 
+/// Heartbeat cadence for the otherwise-silent per-task belief compute (a task can hold hundreds of observers).
+const PROGRESS_INTERVAL: Duration = Duration::from_secs(15);
+
 /// Expand every captured snapshot into per-observer belief + Brier files, streaming one observer at a time.
 pub async fn compute_pending(writer: &SnapshotWriter) {
     for dir in writer.pending_captures() {
@@ -29,12 +33,44 @@ pub async fn compute_pending(writer: &SnapshotWriter) {
     }
 }
 
+/// Offline recovery (`maestro reprise`): finish belief snapshots a crashed run left unarchived. Scans `run_dir` for
+/// orphan `<task>/` directories (those still holding a `topology.json`) and runs the same belief pass + archive over
+/// each — reusing [`compute_dir`], so there's no duplicated compute. Returns the number finished. See SPEC §12.2.
+pub async fn recover(run_dir: &Path) -> std::io::Result<usize> {
+    let writer = SnapshotWriter::new(run_dir, Instant::now())?;
+    let mut orphans = Vec::new();
+    let mut entries = tokio::fs::read_dir(run_dir).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        let path = entry.path();
+        if entry.file_type().await?.is_dir() && path.join("topology.json").is_file() {
+            orphans.push(path);
+        }
+    }
+    orphans.sort();
+    let total = orphans.len();
+    info!(total, dir = %run_dir.display(), "reprise: found unfinished snapshot(s)");
+    let mut finished = 0;
+    for (i, dir) in orphans.iter().enumerate() {
+        let task = dir.file_name().and_then(|s| s.to_str()).unwrap_or("?");
+        info!(task, "reprise: finishing snapshot {}/{}", i + 1, total);
+        match compute_dir(dir, &writer).await {
+            Ok(()) => finished += 1,
+            Err(e) => warn!(error = %e, task, "reprise: failed to finish snapshot"),
+        }
+    }
+    info!(finished, total, "reprise: done");
+    Ok(finished)
+}
+
 async fn compute_dir(dir: &Path, writer: &SnapshotWriter) -> std::io::Result<()> {
+    let task = dir.file_name().and_then(|s| s.to_str()).unwrap_or("?");
     let topology_raw = tokio::fs::read(dir.join("topology.json")).await?;
     let TopologyFile { timestamp, topology } = serde_json::from_slice(&topology_raw).map_err(std::io::Error::other)?;
     let adjacency = Adjacency::build(&topology);
 
     let mut entries = tokio::fs::read_dir(dir.join("state")).await?;
+    let mut done = 0usize;
+    let mut last_log = Instant::now();
     while let Some(entry) = entries.next_entry().await? {
         let path = entry.path();
         let (Some(observer), Some(ext)) = (
@@ -54,6 +90,11 @@ async fn compute_dir(dir: &Path, writer: &SnapshotWriter) -> std::io::Result<()>
         let brier = score_observer(&observer, &beliefs, &topology, &adjacency);
         writer.write_observer(dir, &observer, timestamp, &beliefs, &brier).await?;
         // `beliefs` and `brier` drop here — freed before the next observer is read.
+        done += 1;
+        if last_log.elapsed() >= PROGRESS_INTERVAL {
+            info!(task, observers = done, "snapshot: computing beliefs");
+            last_log = Instant::now();
+        }
     }
     // All observers written — pack the task into `<task>.tar.gzip` and drop the directory. See SPEC §12.2.
     writer.archive_task(dir).await?;
@@ -216,5 +257,25 @@ mod tests {
     fn brier_for_edge_unknown_with_zero_capacity_is_skipped() {
         let c = test_channel("ab_f", "a", "b", 0, 0);
         assert!(brier_for_edge(None, Some(&c)).is_none());
+    }
+
+    #[tokio::test]
+    async fn recover_finishes_orphan_snapshot_dirs() {
+        use tempfile::tempdir;
+        let dir = tempdir().unwrap();
+        let task_dir = dir.path().join("snap1");
+        std::fs::create_dir_all(task_dir.join("state")).unwrap();
+        std::fs::write(
+            task_dir.join("topology.json"),
+            br#"{"task":"snap1","timestamp":0.0,"topology":{"nodes":{},"channels":{}}}"#,
+        )
+        .unwrap();
+        std::fs::write(task_dir.join("state/alice.clnstate"), br#"{"edges":[]}"#).unwrap();
+
+        let finished = recover(dir.path()).await.unwrap();
+
+        assert_eq!(finished, 1);
+        assert!(dir.path().join("snap1.tar.gzip").is_file(), "orphan archived");
+        assert!(!task_dir.exists(), "orphan directory removed");
     }
 }

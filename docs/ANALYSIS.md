@@ -163,6 +163,8 @@ For each `snapshot` action, a gzipped tarball `<output-dir>/<task>.tar.gzip` tha
 
 `topology.json` and `state/` are written live at capture (instant, no per-edge compute). `observers/` is filled **after teardown** — the engine expands each `.{lnd,cln}state` into curves and Brier-scores it then, streaming one observer at a time so memory stays bounded (SPEC §12.2). Once `observers/` is written, the whole `<task>/` directory is packed into `<task>.tar.gzip` and the directory is removed. All files share `task` and `timestamp` headers from the same `Instant`.
 
+That post-teardown pass runs once, after the whole experiment — so a crash at any point leaves every snapshot captured so far as a bare `<task>/` directory (no `<task>.tar.gzip` beside it); recover those offline with `maestro reprise` (see §3.7).
+
 ### 3.0 Reading the archive
 
 Unpack first, then read any file:
@@ -268,6 +270,18 @@ For one `(observer, channel)`:
 - Brier per sample: `(P_k - outcome_k)²`. Mean over `k` = `.brier[channel].brier` in the same file.
 
 The strict inequality matters at the boundary. If you re-derive Brier from beliefs + topology, use `<` not `≤`.
+
+### 3.7 Recovering an interrupted run
+
+Belief curves are computed and archived only after the *whole* experiment finishes — the post-teardown pass (SPEC §12.2). So a run that crashes, OOMs, or is killed at any point leaves every snapshot it captured on disk as a bare `<task>/` directory, never compressed. Finish them offline — no Docker, no re-run of the experiment:
+
+```bash
+maestro reprise <run-dir>
+```
+
+Point it at the **run directory** — `<output-root>/<experiment>/<timestamp>/`, the one holding `events.jsonl` — not the output root. It scans that directory's immediate children, treats every `<task>/` that still holds a `topology.json` as unfinished (a finished task is a `<task>.tar.gzip` with no directory beside it), and replays the same belief pass + archive over each, logging discovery, per-task progress, and a `finished=N total=M` summary. Pointing it one level too high finds nothing and reports `total=0`.
+
+It is safe to re-run. A `<task>/` directory is removed only after its archive is fully written, so if `reprise` itself is interrupted, run it again: it picks up the directories still present and overwrites any half-written archive.
 
 ---
 

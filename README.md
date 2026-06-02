@@ -35,18 +35,24 @@ lightninglabs/lnd:v0.20.1-beta
 Validate an experiment without spinning anything up:
 
 ```
-cargo run --release --bin maestro -- --experiment tiny_experiment.yaml --dry-run
+cargo run --release --bin maestro -- conduct tiny_experiment.yaml --dry-run
 ```
 
 Run for real with a wall-clock cap:
 
 ```
-cargo run --release --bin maestro -- \
-    --experiment tiny_experiment.yaml \
+cargo run --release --bin maestro -- conduct \
+    tiny_experiment.yaml \
     --max-duration 15m
 ```
 
 Output lands in `./results/<experiment-name>/<utc-timestamp>/{events.jsonl, maestro.log}`.
+
+Snapshots are computed and archived only after the run ends, so a crash leaves every one captured so far as a raw `<task>/` directory. Finish them offline — no Docker, no re-run:
+
+```
+cargo run --release --bin maestro -- reprise ./results/<experiment-name>/<utc-timestamp>/
+```
 
 ## Experiment YAML
 
@@ -203,7 +209,7 @@ Sweep is linear-uniform: 100 samples evenly spaced across `(0, capacity)`, i.e. 
 ```
 cargo build --workspace
 cargo test --workspace
-cargo run --bin maestro -- --experiment tiny_experiment.yaml --dry-run
+cargo run --bin maestro -- conduct tiny_experiment.yaml --dry-run
 ```
 
 Code style: prefer terse, voice-bearing comments over verbose tutorials. Field names describe the value; units live in docstrings or the crate-level "money is msat" convention (the field `htlc_minimum` is msat, not `htlc_minimum_msat`).
