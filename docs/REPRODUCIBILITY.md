@@ -141,7 +141,7 @@ The reproducibility guarantee is: **same bundle, same code revision, same image 
 Keep the bundle minimal. Skip:
 
 - The full `target/` directory (rebuildable from the commit).
-- Container volumes from the run (they're scratch state under `--work-root`, destroyed on tear-down).
+- Node data volumes from the run (anonymous Docker volumes of scratch daemon state, reclaimed by `docker rm -v` on tear-down).
 - Cached Docker images (re-pulled by digest).
 - Cargo lock files separate from the commit (the commit pins them already).
 - The full `results/` directory if it contains other unrelated runs — copy only the one timestamped subdirectory.

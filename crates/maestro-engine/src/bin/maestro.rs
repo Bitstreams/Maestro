@@ -69,11 +69,6 @@ struct ConductArgs {
     #[arg(long, default_value_t = maestro_engine::funding::DEFAULT_FLOOR)]
     fund_floor: u64,
 
-    /// Per-run working directory for container volumes (CLN data dir, LND data dir, etc.). If omitted, uses a tempdir
-    /// under `/tmp/maestro-<seconds>`.
-    #[arg(long)]
-    work_root: Option<PathBuf>,
-
     /// Override the bitcoind image. Default `bitcoin/bitcoin:27.0`.
     #[arg(long)]
     bitcoind_image: Option<String>,
@@ -237,19 +232,7 @@ async fn conduct(mut args: ConductArgs) -> ExitCode {
         host_config.lnd_image = img;
     }
 
-    // 3. Working directory.
-    let work_root = args.work_root.clone().unwrap_or_else(|| {
-        std::env::temp_dir().join(format!(
-            "{CONTAINER_NAME_PREFIX}{}",
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
-        ))
-    });
-    if let Err(e) = tokio::fs::create_dir_all(&work_root).await {
-        eprintln!("could not create work_root {}: {e}", work_root.display());
-        return ExitCode::FAILURE;
-    }
-
-    // 4. Launch bitcoind.
+    // 3. Launch bitcoind.
     println!("launching bitcoind ({})...", host_config.bitcoind_image);
     let (bitcoind, bitcoind_container) = match maestro_engine::host::bitcoind::launch(&cm, &host_config, 0).await {
         Ok(pair) => pair,
@@ -260,10 +243,10 @@ async fn conduct(mut args: ConductArgs) -> ExitCode {
     };
     let settlement: Arc<dyn SettlementBackend> = bitcoind;
 
-    // 5. Build CLN and LND factories. Concrete Arcs are also kept locally for `peer_address`, which calls the
+    // 4. Build CLN and LND factories. Concrete Arcs are also kept locally for `peer_address`, which calls the
     //    impl-specific `p2p_port_for` not on the `NodeFactory` trait.
-    let cln_factory = Arc::new(ClnFactory::new(cm.clone(), host_config.clone(), work_root.join("cln")));
-    let lnd_factory = Arc::new(LndFactory::new(cm.clone(), host_config.clone(), work_root.join("lnd")));
+    let cln_factory = Arc::new(ClnFactory::new(cm.clone(), host_config.clone()));
+    let lnd_factory = Arc::new(LndFactory::new(cm.clone(), host_config.clone()));
     let cln_for_peer = cln_factory.clone();
     let lnd_for_peer = lnd_factory.clone();
     let factory: Arc<dyn NodeFactory> = Arc::new(FactoryRouter::new(HashMap::from([
@@ -271,7 +254,7 @@ async fn conduct(mut args: ConductArgs) -> ExitCode {
         (maestro_types::Implementation::Lnd, lnd_factory as Arc<dyn NodeFactory>),
     ])));
 
-    // 6. Run the engine.
+    // 5. Run the engine.
     let config = EngineConfig {
         experiment_path: args.experiment.clone(),
         max_duration,

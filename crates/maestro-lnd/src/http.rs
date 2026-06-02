@@ -86,6 +86,25 @@ impl HttpClient {
         })
     }
 
+    /// No-auth client (`danger_accept_invalid_certs`, no macaroon) for LND run with `--no-macaroons`. See SPEC §10.3.
+    pub fn insecure(base: &str, timeout: Duration) -> Result<Self, HttpError> {
+        let build_client = |for_stream: bool| -> Result<Client, HttpError> {
+            let mut b = Client::builder().danger_accept_invalid_certs(true).connect_timeout(timeout);
+            if !for_stream {
+                b = b.timeout(timeout);
+            }
+            b.build().map_err(|e| HttpError::Transport(e.to_string()))
+        };
+        Ok(Self {
+            inner: Arc::new(Inner {
+                http: build_client(false)?,
+                http_stream: build_client(true)?,
+                base: base.trim_end_matches('/').to_string(),
+                macaroon_hex: String::new(),
+            }),
+        })
+    }
+
     /// Convenience: read PEM and macaroon from disk.
     pub fn from_paths(
         base: &str,
@@ -109,15 +128,22 @@ impl HttpClient {
 
     /// Build a request with the macaroon header pre-set, using the unary client (timeout applies to body read).
     pub(crate) fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
-        self.inner.http.request(method, self.url(path)).header("Grpc-Metadata-macaroon", &self.inner.macaroon_hex)
+        let rb = self.inner.http.request(method, self.url(path));
+        if self.inner.macaroon_hex.is_empty() {
+            rb
+        } else {
+            rb.header("Grpc-Metadata-macaroon", &self.inner.macaroon_hex)
+        }
     }
 
     /// Like `request`, but uses the streaming client (no body-read timeout). For long-lived NDJSON subscriptions.
     pub(crate) fn request_stream(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
-        self.inner
-            .http_stream
-            .request(method, self.url(path))
-            .header("Grpc-Metadata-macaroon", &self.inner.macaroon_hex)
+        let rb = self.inner.http_stream.request(method, self.url(path));
+        if self.inner.macaroon_hex.is_empty() {
+            rb
+        } else {
+            rb.header("Grpc-Metadata-macaroon", &self.inner.macaroon_hex)
+        }
     }
 
     /// Issue a unary call (POST or GET) and deserialize the result.

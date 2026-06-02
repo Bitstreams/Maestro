@@ -137,6 +137,21 @@ impl Lnd {
         })
     }
 
+    /// No-auth client for LND run with `--no-macaroons` (skips TLS verification). See SPEC §10.3.
+    pub fn new_insecure(config: LndConfig) -> Result<Self, LndError> {
+        let http = HttpClient::insecure(&config.base_url, config.timeout)?;
+        let started_at_milliseconds = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        Ok(Self {
+            config,
+            http,
+            node_identifier: OnceCell::new(),
+            invoice_counter: AtomicU64::new(0),
+            started_at_milliseconds,
+            reconcile_sender: tokio::sync::Mutex::new(None),
+            channel_index: std::sync::Mutex::new(std::collections::HashMap::new()),
+        })
+    }
+
     pub fn http(&self) -> &HttpClient {
         &self.http
     }

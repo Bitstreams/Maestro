@@ -54,7 +54,7 @@ Definitions for vocabulary used in the SPEC and the other docs. Grouped by famil
 
 **channel_point.** LND's primary channel identifier. Format: `<txid_big_endian_hex>:<output_index>`. The format Maestro uses as the daemon-side identifier in `AliasMap`.
 
-**macaroon.** LND's authorization token. Admin macaroon grants every RPC; Maestro requires it for full functionality.
+**macaroon.** LND's authorization token; an admin macaroon grants every RPC. Maestro launches LND with `--no-macaroons` and its control APIs bound to loopback, so it presents none (SPEC §10.3).
 
 ---
 

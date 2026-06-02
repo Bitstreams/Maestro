@@ -1,18 +1,10 @@
-//! `NodeFactory` for LND. One container + work dir per node; `provision` reads `tls.cert` and `admin.macaroon` from
-//! the data dir after `lncli getinfo` becomes ready, then builds an `Lnd` client from those paths.
+//! `NodeFactory` for LND: one container per node, config as CLI args, data in an anonymous Docker volume at
+//! `/root/.lnd`, no-auth client (`--no-macaroons` + TLS-skipping) on loopback-bound APIs. See SPEC §10.3.
 //!
-//! Multi-LND on host net works only because the readiness probe pins `--rpcserver` per container — otherwise every LND
-//! past the first dials the first's gRPC and rejects the cert.
+//! Multi-LND on host net needs the readiness probe to pin `--rpcserver` per container, else later nodes dial the first.
 //!
-//! lnd inside the container runs as root and writes `tls.cert` (mode 644) and `admin.macaroon` (mode 640
-//! root:root) under the bind-mounted data dir. On a host where maestro runs as a non-root user, the macaroon
-//! is unreadable. Post-launch `docker exec chown -R <host-uid>:<host-gid> /root/.lnd` makes the credentials
-//! loadable by the LndClient on the host and the volume cleanable at decommission.
-//!
-//! `--noseedbackup` lets lnd auto-init the wallet (fine for regtest); without it, lnd blocks on `lncli create`.
-//!
-//! Lifecycle: `start` resumes a stopped container (`docker start` + readiness + re-read creds); `graceful_stop`/`crash`
-//! stop/kill but KEEP the container + work dir so `start` can resume; `decommission` removes the container + work dir.
+//! Lifecycle: `start` resumes a stopped container (`docker start` + readiness + reconnect); `graceful_stop`/`crash`
+//! stop/kill but KEEP the container + volume so `start` can resume; `decommission` removes the container + volume.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -20,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use maestro_container::{Container, ContainerManager, ContainerSpec, Mount, PortMapping, PortProtocol, ReadinessProbe};
+use maestro_container::{Container, ContainerManager, ContainerSpec, PortMapping, PortProtocol, ReadinessProbe};
 use maestro_lnd::{Lnd, LndConfig};
 use maestro_types::Implementation;
 use std::sync::Mutex as SyncMutex;
@@ -34,12 +26,8 @@ use crate::host::net::{CONTAINER_NAME_PREFIX, HostConfig, PortAllocator};
 
 #[derive(Debug, Error)]
 pub enum LndFactoryError {
-    #[error("filesystem: {0}")]
-    Io(#[from] std::io::Error),
     #[error("container: {0}")]
     Container(#[from] maestro_container::ContainerError),
-    #[error("chown of lnd data dir to host user failed: {0}")]
-    ChownFailed(String),
     #[error("client: {0}")]
     Client(#[from] maestro_lnd::LndError),
     #[error("wrong implementation requested: factory only supports LND, got {0:?}")]
@@ -56,7 +44,6 @@ pub struct LndFactory {
     rest_alloc: PortAllocator,
     grpc_alloc: PortAllocator,
     p2p_alloc: PortAllocator,
-    work_root: PathBuf,
     containers: Arc<Mutex<HashMap<String, NodeHandle>>>,
     /// Sticky across stop/start (see `ClnFactory::p2p_ports`).
     p2p_ports: Arc<SyncMutex<HashMap<String, u16>>>,
@@ -68,7 +55,7 @@ pub struct LndFactory {
 }
 
 impl LndFactory {
-    pub fn new(cm: Arc<ContainerManager>, host_config: HostConfig, work_root: PathBuf) -> Self {
+    pub fn new(cm: Arc<ContainerManager>, host_config: HostConfig) -> Self {
         let rest_alloc = PortAllocator::new(host_config.lnd_rest_base_port);
         let grpc_alloc = PortAllocator::new(host_config.lnd_grpc_base_port);
         let p2p_alloc = PortAllocator::new(host_config.lnd_p2p_base_port);
@@ -81,7 +68,6 @@ impl LndFactory {
             rest_alloc,
             grpc_alloc,
             p2p_alloc,
-            work_root,
             containers: Arc::new(Mutex::new(HashMap::new())),
             p2p_ports: Arc::new(SyncMutex::new(HashMap::new())),
             rest_ports: Arc::new(SyncMutex::new(HashMap::new())),
@@ -97,12 +83,11 @@ impl LndFactory {
         self.p2p_ports.lock().ok()?.get(alias).copied()
     }
 
-    /// Build the `Lnd` client config from the (persistent) bind-mounted cred paths. Shared by `provision` and `start`.
+    /// Build the `Lnd` client config. With `Lnd::new_insecure` the cred paths are unused (TLS skipped, no macaroon).
     fn lnd_config(&self, alias: &str, rest_port: u16) -> LndConfig {
-        let node_dir = self.work_root.join(alias);
         LndConfig {
-            tls_cert_path: node_dir.join("tls.cert"),
-            macaroon_path: node_dir.join("data/chain/bitcoin/regtest/admin.macaroon"),
+            tls_cert_path: PathBuf::new(),
+            macaroon_path: PathBuf::new(),
             base_url: format!("https://127.0.0.1:{rest_port}"),
             // Generous: a single open can stall on post-mine bitcoind contention at scale (see SPEC §10.3).
             timeout: Duration::from_secs(120),
@@ -114,12 +99,13 @@ impl LndFactory {
     /// The readiness probe (`lncli getinfo`, `--rpcserver` pinned per node), reused by launch and resume.
     fn lnd_readiness(grpc_port: u16) -> ReadinessProbe {
         ReadinessProbe {
-            // Pin --rpcserver per node; lncli's default 10009 collides across multi-LND on host net (wrong cert →
-            // ECDSA fail).
+            // Pin --rpcserver per node; lncli's default 10009 collides across multi-LND on host net. `--no-macaroons`
+            // matches the daemon (run without macaroons); lncli still uses the in-container TLS cert.
             command: vec![
                 "lncli".into(),
                 format!("--rpcserver=localhost:{grpc_port}"),
                 "--network=regtest".into(),
+                "--no-macaroons".into(),
                 "getinfo".into(),
             ],
             interval: Duration::from_secs(1),
@@ -156,58 +142,41 @@ impl NodeFactory for LndFactory {
             }
         };
 
-        let node_dir = self.work_root.join(alias);
-        tokio::fs::create_dir_all(&node_dir).await.map_err(LndFactoryError::Io)?;
-
         let bitcoin_user = &self.host_config.bitcoind_rpc_user;
         let bitcoin_password = &self.host_config.bitcoind_rpc_password;
         let bitcoin_port = self.bitcoin_rpc_port;
         let zmq_block = self.zmq_block_port;
         let zmq_tx = self.zmq_tx_port;
-        // [DECISION] noseedbackup auto-inits the wallet. tlsextraip ensures the cert is valid for 127.0.0.1 (host-side
-        // access).
-        let config_text = format!(
-            r#"# Generated by maestro
-[Application Options]
-debuglevel=info
-maxpendingchannels=10
-alias={alias}
-listen=0.0.0.0:{p2p_port}
-rpclisten=0.0.0.0:{grpc_port}
-restlisten=0.0.0.0:{rest_port}
-tlsextraip=127.0.0.1
-noseedbackup=1
-accept-keysend=1
-
-[protocol]
-# Wumbo: allow channels above the BOLT 0.168 BTC cap.
-protocol.wumbo-channels=true
-
-[Bitcoin]
-bitcoin.active=1
-bitcoin.regtest=1
-bitcoin.node=bitcoind
-
-[Bitcoind]
-bitcoind.rpchost=127.0.0.1:{bitcoin_port}
-bitcoind.rpcuser={bitcoin_user}
-bitcoind.rpcpass={bitcoin_password}
-bitcoind.zmqpubrawblock=tcp://127.0.0.1:{zmq_block}
-bitcoind.zmqpubrawtx=tcp://127.0.0.1:{zmq_tx}
-"#
-        );
-        tokio::fs::write(node_dir.join("lnd.conf"), config_text).await.map_err(LndFactoryError::Io)?;
+        // See SPEC §10.3. `--noseedbackup` auto-inits the wallet; without it lnd blocks on `lncli create`.
+        let command = vec![
+            "lnd".into(),
+            "--debuglevel=info".into(),
+            "--maxpendingchannels=10".into(),
+            format!("--alias={alias}"),
+            format!("--listen=0.0.0.0:{p2p_port}"),
+            format!("--rpclisten=127.0.0.1:{grpc_port}"),
+            format!("--restlisten=127.0.0.1:{rest_port}"),
+            "--noseedbackup".into(),
+            "--accept-keysend".into(),
+            "--no-macaroons".into(),
+            // Wumbo: allow channels above the BOLT 0.168 BTC cap.
+            "--protocol.wumbo-channels".into(),
+            "--bitcoin.active".into(),
+            "--bitcoin.regtest".into(),
+            "--bitcoin.node=bitcoind".into(),
+            format!("--bitcoind.rpchost=127.0.0.1:{bitcoin_port}"),
+            format!("--bitcoind.rpcuser={bitcoin_user}"),
+            format!("--bitcoind.rpcpass={bitcoin_password}"),
+            format!("--bitcoind.zmqpubrawblock=tcp://127.0.0.1:{zmq_block}"),
+            format!("--bitcoind.zmqpubrawtx=tcp://127.0.0.1:{zmq_tx}"),
+        ];
 
         let spec = ContainerSpec {
             image: self.host_config.lnd_image.clone(),
             name: format!("{CONTAINER_NAME_PREFIX}lnd-{alias}"),
-            command: vec!["lnd".into(), "--configfile=/root/.lnd/lnd.conf".into()],
+            command,
             environment: vec![],
-            mounts: vec![Mount {
-                host_path: node_dir.clone(),
-                container_path: PathBuf::from("/root/.lnd"),
-                read_only: false,
-            }],
+            mounts: vec![],
             ports: vec![
                 PortMapping { container_port: rest_port, host_port: rest_port, protocol: PortProtocol::Tcp },
                 PortMapping { container_port: grpc_port, host_port: grpc_port, protocol: PortProtocol::Tcp },
@@ -219,18 +188,11 @@ bitcoind.zmqpubrawtx=tcp://127.0.0.1:{zmq_tx}
         info!(name = %spec.name, %rest_port, %grpc_port, %p2p_port, "launching LND container");
         let container = self.cm.launch(&spec).await.map_err(LndFactoryError::Container)?;
 
-        // Readiness probe (`lncli getinfo`) only succeeds once the daemon has written both `tls.cert` and
-        // `admin.macaroon` AND unlocked the wallet — so by the time `cm.launch` returns, both files exist.
-        // The remaining problem is *readability*: lnd runs as root inside the container and writes the macaroon
-        // with mode 640 root:root. The host-side maestro process (running as a non-root user) then can't read
-        // it. Chown the data dir to the host uid:gid via docker exec so the macaroon and TLS cert are loadable
-        // by the LndClient on the host, and the volume can be cleaned up at decommission time.
-        chown_data_dir_to_host(&container, "/root/.lnd").await?;
-
-        // Keep the container so a later `start` resumes this node; creds are re-read from the (persistent) data dir.
+        // No chown, no cred read: data is in a Docker volume and the client is no-auth (loopback + `--no-macaroons`).
+        // Keep the container so a later `start` resumes this node.
         self.containers.lock().await.insert(alias.to_string(), NodeHandle { container });
 
-        let lnd = Lnd::new(self.lnd_config(alias, rest_port)).map_err(LndFactoryError::Client)?;
+        let lnd = Lnd::new_insecure(self.lnd_config(alias, rest_port)).map_err(LndFactoryError::Client)?;
         Ok(Arc::new(lnd))
     }
 
@@ -258,7 +220,7 @@ bitcoind.zmqpubrawtx=tcp://127.0.0.1:{zmq_tx}
         info!(alias, "LND start: resuming stopped container");
         container.start().await.map_err(LndFactoryError::Container)?;
         container.await_ready(&Self::lnd_readiness(grpc_port)).await.map_err(LndFactoryError::Container)?;
-        let lnd = Lnd::new(self.lnd_config(alias, rest_port)).map_err(LndFactoryError::Client)?;
+        let lnd = Lnd::new_insecure(self.lnd_config(alias, rest_port)).map_err(LndFactoryError::Client)?;
         Ok(Arc::new(lnd))
     }
 
@@ -275,19 +237,12 @@ bitcoind.zmqpubrawtx=tcp://127.0.0.1:{zmq_tx}
     }
 
     async fn decommission(&self, alias: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let mut g = self.containers.lock().await;
-        if let Some(handle) = g.remove(alias) {
-            // Force-remove, no graceful stop (see SPEC §10.2).
-            if let Err(e) = handle.container.remove().await {
-                warn!(error = %e, alias, "LND remove failed");
-            }
-        }
-        // Final teardown: remove the host volume too.
-        let node_dir = self.work_root.join(alias);
-        if node_dir.exists()
-            && let Err(e) = tokio::fs::remove_dir_all(&node_dir).await
+        // Force-remove the container; `docker rm -v` reclaims its anonymous data volume. No host dir to clean.
+        let handle = self.containers.lock().await.remove(alias);
+        if let Some(handle) = handle
+            && let Err(e) = handle.container.remove().await
         {
-            warn!(error = %e, alias, dir = %node_dir.display(), "LND volume cleanup failed");
+            warn!(error = %e, alias, "LND remove failed");
         }
         Ok(())
     }
@@ -306,18 +261,4 @@ bitcoind.zmqpubrawtx=tcp://127.0.0.1:{zmq_tx}
         }
         Ok(())
     }
-}
-
-/// `chown -R <host-uid>:<host-gid> <path>` inside the container. Files written by the daemon (which runs as root
-/// inside the image) become readable + deletable by the maestro host process. Caller invokes this once per node,
-/// right after `cm.launch` returns.
-async fn chown_data_dir_to_host(container: &Container, path: &str) -> Result<(), LndFactoryError> {
-    let uid = nix::unistd::Uid::current().as_raw();
-    let gid = nix::unistd::Gid::current().as_raw();
-    let owner = format!("{uid}:{gid}");
-    let out = container.exec(&["chown", "-R", &owner, path]).await.map_err(LndFactoryError::Container)?;
-    if out.exit_code != 0 {
-        return Err(LndFactoryError::ChownFailed(format!("exit={} stderr={}", out.exit_code, out.stderr.trim())));
-    }
-    Ok(())
 }
