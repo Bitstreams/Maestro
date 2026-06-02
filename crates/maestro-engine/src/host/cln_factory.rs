@@ -134,6 +134,15 @@ disable-plugin=cln-grpc
 alias={alias}
 developer
 log-level=info
+# Bound DB growth: prune terminal pay/forward/invoice records. Beliefs read askrene + listchannels,
+# never these tables, so pruning is metric-neutral.
+autoclean-cycle=300
+autoclean-succeededpays-age=600
+autoclean-failedpays-age=600
+autoclean-succeededforwards-age=600
+autoclean-failedforwards-age=600
+autoclean-paidinvoices-age=600
+autoclean-expiredinvoices-age=600
 "#
         );
         // developer mode = 1-block channel confirmation (vs 6).
