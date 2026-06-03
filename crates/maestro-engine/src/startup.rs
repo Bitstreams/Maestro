@@ -73,10 +73,12 @@ pub use crate::funding::FundingParams;
 /// burst without saturating either the API socket or the host's file-descriptor budget.
 const BRING_UP_PARALLELISM: usize = 16;
 
-/// LND's funding manager has a hardcoded global pending-channel limit of 50 per node (`pendingChansLimit` in
-/// `funding/manager.go`). Opens happen before any mining, so hub nodes accumulate pending channels fast. Mine
-/// after every batch so the peak stays below the limit. See SPEC §10.3.
-const OPEN_BATCH_SIZE: usize = 45;
+/// LND caps pending channels at ~50 per node (`pendingChansLimit`, funder side). Opens run in rounds — one channel per
+/// source per round — so a round adds ≤1 pending per node; mine every `OPEN_MINE_ROUNDS` rounds to stay under the cap.
+/// See SPEC §10.3.
+const OPEN_MINE_ROUNDS: usize = 45;
+/// Concurrent opens within a round; each hits a distinct source/daemon, so this just bounds daemon + bitcoind load.
+const OPEN_CONCURRENCY: usize = 32;
 const OPEN_BATCH_SETTLE_MS: u64 = 5_000;
 
 /// Heartbeat cadence for the long, otherwise-silent bring-up phases (connect-peer, channel-open, policy push).
@@ -269,9 +271,9 @@ where
         }
     }
 
-    // Canonical-side opens (`source < destination`), concurrent within each mine-bounded batch. Resolve the
-    // destination pubkey + reverse alias up front so the open pass is pure RPC; bind both aliases and emit a
-    // synthetic `ChannelOpened` per direction on the consume side. See SPEC §10.3.
+    // Canonical-side opens (`source < destination`). A source's opens run sequentially — CLN funds it as one UTXO and
+    // chains change outputs across its opens — while distinct sources run concurrently. Resolve the destination pubkey
+    // + reverse alias up front so the open pass is pure RPC. See SPEC §10.3.
     struct OpenSpec {
         alias: String,
         reverse: Option<String>,
@@ -310,10 +312,18 @@ where
     }
     let total_channels = specs.len();
     info!(channels = total_channels, "opening channels");
+    // Group by source; round `r` opens the r-th channel of every source — distinct sources, so concurrent opens never
+    // contend for a source's UTXO. Mine every OPEN_MINE_ROUNDS rounds (each round adds ≤1 pending channel per node).
+    let mut by_source: std::collections::BTreeMap<String, Vec<OpenSpec>> = std::collections::BTreeMap::new();
+    for spec in specs {
+        by_source.entry(spec.src.clone()).or_default().push(spec);
+    }
+    let rounds = by_source.values().map(Vec::len).max().unwrap_or(0);
     let mut opened = 0usize;
+    let mut rounds_since_mine = 0usize;
     let mut last_progress = std::time::Instant::now();
-    for batch in specs.chunks(OPEN_BATCH_SIZE) {
-        let results = stream::iter(batch.iter().map(|spec| {
+    for r in 0..rounds {
+        let results = stream::iter(by_source.values().filter_map(|chans| chans.get(r)).map(|spec| {
             let backends = backends.clone();
             let alias = spec.alias.clone();
             let reverse = spec.reverse.clone();
@@ -333,12 +343,13 @@ where
                 Ok::<_, StartupError>((alias, reverse, src, dst, capacity, daemon_identifier))
             }
         }))
-        .buffer_unordered(OPEN_BATCH_SIZE)
+        .buffer_unordered(OPEN_CONCURRENCY)
         .collect::<Vec<_>>()
         .await;
 
         // Both directions share one daemon-side identifier; bind each alias and emit a `ChannelOpened` per direction
         // so `Network::apply` keeps both records. The daemon's own event follows with `source = ""`, idempotent here.
+        let round_size = results.len();
         for result in results {
             let (alias, reverse, src, dst, capacity, daemon_identifier) = result?;
             if let Err(e) = aliases.bind_channel(&alias, &daemon_identifier) {
@@ -367,11 +378,19 @@ where
             }
         }
 
-        opened += batch.len();
+        opened += round_size;
+        rounds_since_mine += 1;
         if last_progress.elapsed() >= PROGRESS_LOG_INTERVAL {
             info!(opened, total = total_channels, "channel-open progress");
             last_progress = std::time::Instant::now();
         }
+        if rounds_since_mine >= OPEN_MINE_ROUNDS {
+            settlement.mine_blocks(confirmation_blocks, None).await.map_err(StartupError::Mine)?;
+            tokio::time::sleep(Duration::from_millis(OPEN_BATCH_SETTLE_MS)).await;
+            rounds_since_mine = 0;
+        }
+    }
+    if rounds_since_mine > 0 {
         settlement.mine_blocks(confirmation_blocks, None).await.map_err(StartupError::Mine)?;
         tokio::time::sleep(Duration::from_millis(OPEN_BATCH_SETTLE_MS)).await;
     }
