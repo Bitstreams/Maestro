@@ -189,6 +189,10 @@ impl NodeBackend for MockBackend {
         self.calls.lock().unwrap().reconcile_count += 1;
         Ok(())
     }
+    async fn channels_ready(&self) -> Result<usize, BackendError> {
+        Ok(usize::MAX) // mock channels are instantly routable; don't gate bring-up in tests
+    }
+
     async fn local_channel_balances(&self) -> Result<Vec<(String, u64)>, BackendError> {
         Ok(self.balances_returns.lock().unwrap().clone())
     }

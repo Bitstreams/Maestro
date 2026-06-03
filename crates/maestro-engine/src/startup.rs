@@ -82,6 +82,10 @@ const OPEN_BATCH_SETTLE_MS: u64 = 5_000;
 /// Heartbeat cadence for the long, otherwise-silent bring-up phases (connect-peer, channel-open, policy push).
 const PROGRESS_LOG_INTERVAL: Duration = Duration::from_secs(15);
 
+/// Channel-activation wait: deadline + poll interval. See SPEC §10.3.
+const CHANNEL_ACTIVE_DEADLINE: Duration = Duration::from_secs(120);
+const CHANNEL_ACTIVE_POLL: Duration = Duration::from_secs(1);
+
 #[allow(clippy::too_many_arguments)]
 pub async fn bring_up<F>(
     topology: &Network,
@@ -344,8 +348,41 @@ where
 
     debug!(count = confirmation_blocks, "mining confirmation blocks");
     settlement.mine_blocks(confirmation_blocks, None).await.map_err(StartupError::Mine)?;
-    // Let daemons see the tip before policy push.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // Wait until every node's channels are ready to route before returning. See SPEC §10.3.
+    let mut expected_channels: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for ch in topology.channels.values() {
+        if ch.source < ch.destination {
+            *expected_channels.entry(ch.source.clone()).or_default() += 1;
+            *expected_channels.entry(ch.destination.clone()).or_default() += 1;
+        }
+    }
+    if !expected_channels.is_empty() {
+        info!(nodes = expected_channels.len(), "waiting for channels to activate");
+        let deadline = std::time::Instant::now() + CHANNEL_ACTIVE_DEADLINE;
+        let mut pending: futures::stream::FuturesUnordered<_> = expected_channels
+            .iter()
+            .filter_map(|(alias, &want)| {
+                let backend = backends.get(alias)?;
+                let alias = alias.clone();
+                Some(async move {
+                    loop {
+                        if let Ok(ready) = backend.channels_ready().await
+                            && ready >= want
+                        {
+                            return;
+                        }
+                        if std::time::Instant::now() >= deadline {
+                            warn!(alias = %alias, want, "channels not all active before deadline; proceeding");
+                            return;
+                        }
+                        tokio::time::sleep(CHANNEL_ACTIVE_POLL).await;
+                    }
+                })
+            })
+            .collect();
+        while pending.next().await.is_some() {}
+    }
 
     // Per-channel policy. Skip CLN-incompatible fields (cltv/enabled) for CLN sources — otherwise `setchannel` returns
     // Remote.

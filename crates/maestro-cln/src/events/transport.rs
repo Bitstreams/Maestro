@@ -372,6 +372,22 @@ pub(crate) async fn list_peer_channels(http: &HttpClient) -> Result<Vec<ChannelE
     Ok(out)
 }
 
+/// Count of `CHANNELD_NORMAL` channels — bring-up readiness. See SPEC §10.3.
+pub(crate) async fn count_normal_channels(http: &HttpClient) -> Result<usize, crate::http::HttpError> {
+    #[derive(serde::Deserialize)]
+    struct Response {
+        #[serde(default)]
+        channels: Vec<Channel>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Channel {
+        #[serde(default)]
+        state: Option<String>,
+    }
+    let response: Response = http.call("listpeerchannels", serde_json::json!({})).await?;
+    Ok(response.channels.iter().filter(|c| c.state.as_deref() == Some("CHANNELD_NORMAL")).count())
+}
+
 async fn recv_text(ws: &mut WsStream) -> Result<String, TransportError> {
     while let Some(msg) = ws.next().await {
         let m = msg.map_err(|e| TransportError::WebSocket(e.to_string()))?;

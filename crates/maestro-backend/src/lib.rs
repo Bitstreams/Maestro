@@ -158,6 +158,11 @@ pub trait NodeBackend: Send + Sync {
     /// Snapshot uses this to compose a self-consistent point-in-time view without depending on event-broadcast timing.
     async fn local_channel_balances(&self) -> Result<Vec<(String, u64)>, BackendError>;
 
+    /// Channels ready to route (CLN `CHANNELD_NORMAL`, LND open). Polled by bring-up. See SPEC §10.3. Default errs.
+    async fn channels_ready(&self) -> Result<usize, BackendError> {
+        Err(BackendError::Remote("channels_ready not implemented for this backend".into()))
+    }
+
     /// Capture this observer's raw learned routing model as JSON — no per-edge curve compute. Backends translate
     /// daemon-side identifiers (pubkeys, scids) to topology channel aliases via `network` and `aliases`, so the
     /// serialized state is self-contained for offline analysis; [`ChannelBeliefs`] are expanded from it later. Default

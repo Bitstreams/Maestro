@@ -530,6 +530,11 @@ impl NodeBackend for Lnd {
         }
     }
 
+    async fn channels_ready(&self) -> Result<usize, BackendError> {
+        let entries = events::reconcile::list_channels(&self.http).await.map_err(LndError::Http)?;
+        Ok(entries.len())
+    }
+
     async fn local_channel_balances(&self) -> Result<Vec<(String, u64)>, BackendError> {
         let entries = events::reconcile::list_channels(&self.http).await.map_err(LndError::Http)?;
         let mut g = self.channel_index.lock().expect("channel_index poisoned");

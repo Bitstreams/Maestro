@@ -369,6 +369,11 @@ impl NodeBackend for Cln {
         }
     }
 
+    async fn channels_ready(&self) -> Result<usize, BackendError> {
+        let n = events::transport::count_normal_channels(&self.http).await.map_err(ClnError::Http)?;
+        Ok(n)
+    }
+
     async fn local_channel_balances(&self) -> Result<Vec<(String, u64)>, BackendError> {
         let entries = events::transport::list_peer_channels(&self.http).await.map_err(ClnError::Http)?;
         Ok(entries.into_iter().map(|e| (e.channel_id, e.balance)).collect())
