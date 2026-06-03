@@ -95,24 +95,25 @@ fn is_retryable(e: &streaming::StreamError) -> bool {
     }
 }
 
-/// Bounded exponential backoff: chain-notifier/htlc router come up later than the LND HTTP listener, so first GETs
-/// often fail. Cumulative ~7.7s (200+500+1000+2000+4000 ms) before giving up.
+/// Retry the open until a deadline — LND's chain notifier/router come up after its HTTP listener, slower at scale.
 async fn open_retry<F, Fut>(path: &str, mut open: F) -> Result<StreamHandle, streaming::StreamError>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<StreamHandle, streaming::StreamError>>,
 {
-    for delay_ms in [200u64, 500, 1000, 2000, 4000] {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let mut delay = std::time::Duration::from_millis(200);
+    loop {
         match open().await {
             Ok(s) => return Ok(s),
-            Err(e) if is_retryable(&e) => {
-                debug!(path, error = %e, delay_ms, "stream open retry");
-                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            Err(e) if is_retryable(&e) && std::time::Instant::now() < deadline => {
+                debug!(path, error = %e, ?delay, "stream open retry");
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(std::time::Duration::from_secs(5));
             }
             Err(e) => return Err(e),
         }
     }
-    open().await
 }
 
 fn spawn_channel_event_stream(
