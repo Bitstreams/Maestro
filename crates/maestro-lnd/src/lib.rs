@@ -300,15 +300,16 @@ impl NodeBackend for Lnd {
         if push_sat > 0 {
             body.as_object_mut().unwrap().insert("push_sat".into(), json!(push_sat.to_string()));
         }
-        // LND rejects opens until its wallet reaches the chain tip; retry while it catches up.
+        // Retry transient open failures to a deadline — wallet not yet synced, or a stale funding handshake. See SPEC §10.3.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         let mut delay = std::time::Duration::from_millis(500);
         let response: ChannelPoint = loop {
             match self.http.call(Method::POST, "/v1/channels", Some(body.clone())).await {
                 Ok(r) => break r,
                 Err(e) => {
-                    let syncing = matches!(&e, HttpError::Rpc { message, .. } if message.contains("fully synced"));
-                    if syncing && std::time::Instant::now() < deadline {
+                    let transient = matches!(&e, HttpError::Rpc { message, .. }
+                        if message.contains("fully synced") || message.contains("funding failed due to internal error"));
+                    if transient && std::time::Instant::now() < deadline {
                         tokio::time::sleep(delay).await;
                         delay = (delay * 2).min(std::time::Duration::from_secs(5));
                     } else {

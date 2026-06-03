@@ -254,7 +254,23 @@ impl NodeBackend for Cln {
             // `push_msat` is CLN's RPC field name; we send msat as a `"<n>msat"` string.
             body.as_object_mut().unwrap().insert("push_msat".into(), json!(format!("{}msat", push)));
         }
-        let response: FundChannel = self.http.call("fundchannel", body).await.map_err(ClnError::Http)?;
+        // Retry the transient `funding failed due to internal error` (a stale funding handshake) to a deadline. See SPEC §10.3.
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        let mut delay = Duration::from_millis(500);
+        let response: FundChannel = loop {
+            match self.http.call("fundchannel", body.clone()).await {
+                Ok(r) => break r,
+                Err(e) => {
+                    let transient = matches!(&e, HttpError::Rpc { message, .. } if message.contains("funding failed due to internal error"));
+                    if transient && std::time::Instant::now() < deadline {
+                        tokio::time::sleep(delay).await;
+                        delay = (delay * 2).min(Duration::from_secs(5));
+                    } else {
+                        return Err(ClnError::Http(e).into());
+                    }
+                }
+            }
+        };
         Ok(response.channel_identifier)
     }
 
