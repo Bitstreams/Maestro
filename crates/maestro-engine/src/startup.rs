@@ -48,6 +48,8 @@ pub enum StartupError {
         #[source]
         source: maestro_backend::BackendError,
     },
+    #[error("batch-fund sources from settlement: {0}")]
+    FundBatch(#[source] maestro_backend::BackendError),
     #[error("open_channel {alias}: {source}")]
     OpenChannel {
         alias: String,
@@ -97,6 +99,24 @@ where
 {
     // `topology.channels` is directional (2 records per Lightning channel) — report the Lightning-channel count.
     info!(nodes = topology.nodes.len(), channels = topology.channels.len() / 2, "starting bring-up");
+
+    // Funding targets + pre-mine, before any node launches. Canonical (lex-smaller) side only. See SPEC §10.3.
+    let mut targets: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    for ch in topology.channels.values() {
+        if ch.source < ch.destination {
+            *targets.entry(ch.source.clone()).or_default() += ch.capacity;
+        }
+    }
+    for amount in targets.values_mut() {
+        *amount = crate::funding::target_msat(*amount, &funding);
+    }
+    const BTC_MSAT: u64 = 100_000_000_000;
+    let total_need: u64 = targets.values().sum();
+    if total_need > 50 * BTC_MSAT {
+        let premine = (total_need.div_ceil(50 * BTC_MSAT) + 120) as u32; // +100 maturity lag, +20 margin
+        info!(need_btc = total_need / BTC_MSAT, premine, "pre-mining mature coins (before node launch)");
+        settlement.mine_blocks(premine, None).await.map_err(StartupError::Mine)?;
+    }
 
     let mut forwarder_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
@@ -148,39 +168,31 @@ where
         }));
     }
 
-    // Fund each source-of-channel node from settlement. Mine 1 block after every send so the funding tx confirms
-    // before the next: bitcoind's default mempool-descendant limit is 25, and chaining all funding txs through
-    // wallet change outputs would hit it at the 26th source on large topologies. After the loop, mine 5 more so
-    // even the last funding tx reaches CLN/LND's ≥6-conf bar for `fundchannel` inputs. Sum capacity on the
-    // canonical (lex-smaller-source) side only — `topology.channels` is directional.
-    let mut targets: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
-    for ch in topology.channels.values() {
-        if ch.source < ch.destination {
-            *targets.entry(ch.source.clone()).or_default() += ch.capacity;
-        }
+    // Fund all sources in one `sendmany` (addresses fetched concurrently), then confirm. See SPEC §10.3.
+    let mut outputs: Vec<(String, u64)> = Vec::with_capacity(targets.len());
+    let mut addr_fetches = stream::iter(targets.iter().filter_map(|(alias, target_msat)| {
+        let backend = backends.get(alias)?;
+        let alias = alias.clone();
+        let target = *target_msat;
+        Some(async move {
+            backend
+                .new_address()
+                .await
+                .map(|addr| (addr, target))
+                .map_err(|source| StartupError::Fund { alias, source })
+        })
+    }))
+    .buffer_unordered(BRING_UP_PARALLELISM);
+    while let Some(result) = addr_fetches.next().await {
+        outputs.push(result?);
     }
-    for amount in targets.values_mut() {
-        *amount = crate::funding::target_msat(*amount, &funding);
-    }
-    // Mine enough mature coins up front to cover the whole funding need. bitcoind's pre-mine leaves only ~1
-    // spendable coinbase (~50 BTC), but a single source can need hundreds, and funding order is
-    // nondeterministic — so a big source funded early would fail "insufficient funds". See SPEC §10.3.
-    const BTC_MSAT: u64 = 100_000_000_000;
-    let total_need: u64 = targets.values().sum();
-    if total_need > 50 * BTC_MSAT {
-        let premine = (total_need.div_ceil(50 * BTC_MSAT) + 120) as u32; // +100 maturity lag, +20 margin
-        info!(need_btc = total_need / BTC_MSAT, premine, "pre-mining mature coins to cover funding");
-        settlement.mine_blocks(premine, None).await.map_err(StartupError::Mine)?;
-    }
-    for (alias, target_msat) in &targets {
-        let Some(backend) = backends.get(alias) else { continue };
-        crate::funding::top_up(alias, &backend, &settlement, *target_msat)
-            .await
-            .map_err(|source| StartupError::Fund { alias: alias.clone(), source })?;
-        settlement.mine_blocks(1, None).await.map_err(StartupError::Mine)?;
+    if !outputs.is_empty() {
+        let total_msat: u64 = outputs.iter().map(|(_, a)| *a).sum();
+        info!(sources = outputs.len(), total_msat, "funding all sources in one batched transaction");
+        settlement.send_many(&outputs).await.map_err(StartupError::FundBatch)?;
+        settlement.mine_blocks(6, None).await.map_err(StartupError::Mine)?; // fundchannel input-bar confirmations
     }
     if !targets.is_empty() {
-        settlement.mine_blocks(5, None).await.map_err(StartupError::Mine)?;
         // Drain every source's settle-wait concurrently, emitting a 15s heartbeat (settled / total) so the
         // wait isn't a silent black box — a flat count means stuck, a climbing one means progress. See SPEC §10.3.
         let mut pending: futures::stream::FuturesUnordered<_> = targets

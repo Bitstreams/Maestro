@@ -151,6 +151,18 @@ impl SettlementBackend for Bitcoind {
         Ok(TransactionIdentifier(transaction_identifier))
     }
 
+    async fn send_many(&self, outputs: &[(String, u64)]) -> Result<(), BackendError> {
+        if outputs.is_empty() {
+            return Ok(());
+        }
+        // One sendmany; msat→BTC. See SPEC §10.3.
+        let amounts: serde_json::Map<String, serde_json::Value> =
+            outputs.iter().map(|(addr, msat)| (addr.clone(), serde_json::json!(msat_to_btc(*msat)))).collect();
+        let _: serde_json::Value =
+            self.rpc.call("sendmany", serde_json::json!(["", amounts])).await.map_err(BitcoindError::from)?;
+        Ok(())
+    }
+
     async fn block_height(&self) -> Result<u64, BackendError> {
         let res: serde_json::Value =
             self.rpc.call("getblockcount", serde_json::json!([])).await.map_err(BitcoindError::from)?;

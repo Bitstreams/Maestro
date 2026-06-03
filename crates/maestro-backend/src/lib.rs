@@ -87,6 +87,13 @@ pub trait SettlementBackend: Send + Sync {
         Ok(())
     }
     async fn send_to_address(&self, addr: &str, amount: u64) -> Result<TransactionIdentifier, BackendError>;
+    /// Fund many addresses in one tx (msat). Default loops `send_to_address`; batch backends override. See SPEC §10.3.
+    async fn send_many(&self, outputs: &[(String, u64)]) -> Result<(), BackendError> {
+        for (addr, amount) in outputs {
+            self.send_to_address(addr, *amount).await?;
+        }
+        Ok(())
+    }
     async fn block_height(&self) -> Result<u64, BackendError>;
     async fn subscribe_events(&self) -> Result<BoxStream<'static, NetworkEvent>, BackendError>;
 }
