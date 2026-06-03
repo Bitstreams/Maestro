@@ -140,6 +140,14 @@ impl NodeFactory for ClnFactory {
             format!("--alias={alias}"),
             "--developer".into(),
             "--log-level=info".into(),
+            // Autoclean trims old forwards/pays/invoices to bound DB size — matters when the volume is RAM-backed. See SPEC §10.3.
+            "--autoclean-cycle=60".into(),
+            "--autoclean-succeededforwards-age=60".into(),
+            "--autoclean-failedforwards-age=60".into(),
+            "--autoclean-succeededpays-age=60".into(),
+            "--autoclean-failedpays-age=60".into(),
+            "--autoclean-paidinvoices-age=60".into(),
+            "--autoclean-expiredinvoices-age=60".into(),
         ];
 
         let spec = ContainerSpec {
