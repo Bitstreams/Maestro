@@ -241,49 +241,54 @@ where
     }
     let total_pairs = peer_pairs.len();
     info!(pairs = total_pairs, "connecting peers");
-    let mut last_progress = std::time::Instant::now();
+    let mut connects = stream::iter(peer_pairs.into_iter().filter_map(|(a, b)| {
+        let Some(backend_a) = backends.get(&a) else {
+            warn!(alias = %a, "skip connect_peer: missing backend");
+            return None;
+        };
+        let Some(b_public_key) = aliases.node_identifier_of(&b) else {
+            warn!(alias = %b, "skip connect_peer: missing public_key binding");
+            return None;
+        };
+        let address = peer_address(&b);
+        Some(async move {
+            // Non-fatal: peer may already be connected.
+            if let Err(e) = backend_a.connect_peer(&b_public_key, &address).await {
+                warn!(error = %e, %a, %b, "connect_peer warning (peer may already be connected)");
+            }
+        })
+    }))
+    .buffer_unordered(BRING_UP_PARALLELISM);
     let mut connected = 0usize;
-    for (a, b) in peer_pairs {
+    let mut last_progress = std::time::Instant::now();
+    while connects.next().await.is_some() {
         connected += 1;
         if last_progress.elapsed() >= PROGRESS_LOG_INTERVAL {
             info!(connected, total = total_pairs, "connect-peer progress");
             last_progress = std::time::Instant::now();
         }
-        let Some(backend_a) = backends.get(&a) else {
-            warn!(alias = %a, "skip connect_peer: missing backend");
-            continue;
-        };
-        let Some(b_public_key) = aliases.node_identifier_of(&b) else {
-            warn!(alias = %b, "skip connect_peer: missing public_key binding");
-            continue;
-        };
-        let address = peer_address(&b);
-        if let Err(e) = backend_a.connect_peer(&b_public_key, &address).await {
-            // Non-fatal: peer may already be connected.
-            warn!(error = %e, %a, %b, "connect_peer warning (peer may already be connected)");
-        }
     }
 
-    // Open each Lightning channel once, on the canonical side (`source < destination`). Both directional records in
-    // `topology.channels` get their alias bound to the same daemon-id and a synthetic `ChannelOpened` emitted so
-    // `Network::apply` keeps both Channel records around.
-    let total_channels = topology.channels.len() / 2;
-    info!(channels = total_channels, "opening channels");
-    let mut opens_since_mine = 0usize;
-    let mut opened = 0usize;
-    let mut last_progress = std::time::Instant::now();
-    for (channel_alias, ch) in &topology.channels {
+    // Canonical-side opens (`source < destination`), concurrent within each mine-bounded batch. Resolve the
+    // destination pubkey + reverse alias up front so the open pass is pure RPC; bind both aliases and emit a
+    // synthetic `ChannelOpened` per direction on the consume side. See SPEC §10.3.
+    struct OpenSpec {
+        alias: String,
+        reverse: Option<String>,
+        src: String,
+        dst: String,
+        dst_key: String,
+        capacity: u64,
+        push: u64,
+    }
+    let alias_by_pair: std::collections::HashMap<(&str, &str), &str> =
+        topology.channels.iter().map(|(a, ch)| ((ch.source.as_str(), ch.destination.as_str()), a.as_str())).collect();
+    let mut specs: Vec<OpenSpec> = Vec::with_capacity(topology.channels.len() / 2);
+    for (alias, ch) in &topology.channels {
         if ch.source >= ch.destination {
-            // Reverse direction — bind + emit will happen in the canonical pass below.
             continue;
         }
-        let Some(backend) = backends.get(&ch.source) else {
-            return Err(StartupError::OpenChannel {
-                alias: ch.source.clone(),
-                source: maestro_backend::BackendError::Remote("source backend missing during open_channel".into()),
-            });
-        };
-        let Some(destination_public_key) = aliases.node_identifier_of(&ch.destination) else {
+        let Some(dst_key) = aliases.node_identifier_of(&ch.destination) else {
             return Err(StartupError::OpenChannel {
                 alias: ch.destination.clone(),
                 source: maestro_backend::BackendError::Remote(
@@ -291,63 +296,85 @@ where
                 ),
             });
         };
-        // Counterparty's initial outbound = capacity - funder's balance. Sourced from the reverse record's `balance`
-        // (= counterparty's outbound) which equals `capacity - ch.balance` by the loader's pair invariant. The
-        // topology must keep the funder side ≥ reserve + commit fee or the open fails (see SPEC §6).
-        let push = ch.capacity.saturating_sub(ch.balance);
-        let daemon_identifier = backend
-            .open_channel(&destination_public_key, ch.capacity, push)
-            .await
-            .map_err(|source| StartupError::OpenChannel { alias: channel_alias.clone(), source })?;
-        // Both directions share one daemon-side channel identifier; bind each user alias to it.
-        if let Err(e) = aliases.bind_channel(channel_alias, &daemon_identifier) {
-            warn!(error = %e, channel = channel_alias, "channel alias binding rejected");
-        }
-        let reverse_alias = topology
-            .channels
-            .iter()
-            .find(|(_, c)| c.source == ch.destination && c.destination == ch.source)
-            .map(|(a, _)| a.clone());
-        if let Some(reverse_alias) = &reverse_alias
-            && let Err(e) = aliases.bind_channel(reverse_alias, &daemon_identifier)
-        {
-            warn!(error = %e, channel = reverse_alias, "reverse channel alias binding rejected");
-        }
-
-        // One synthetic `ChannelOpened` per direction so the in-memory `Network` carries both records. Daemon's own
-        // event will follow with `source = ""` and is idempotent against the canonical record.
-        let _ = events_sender.send(NetworkEvent::ChannelOpened {
-            observer: ch.source.clone(),
-            channel: channel_alias.clone(),
-            source: ch.source.clone(),
-            destination: ch.destination.clone(),
+        // Counterparty's initial outbound = capacity - funder's balance; the funder side must stay ≥ reserve + commit
+        // fee or the open fails (see SPEC §6).
+        specs.push(OpenSpec {
+            alias: alias.clone(),
+            reverse: alias_by_pair.get(&(ch.destination.as_str(), ch.source.as_str())).map(|s| s.to_string()),
+            src: ch.source.clone(),
+            dst: ch.destination.clone(),
+            dst_key,
             capacity: ch.capacity,
+            push: ch.capacity.saturating_sub(ch.balance),
         });
-        if let Some(reverse_alias) = reverse_alias {
+    }
+    let total_channels = specs.len();
+    info!(channels = total_channels, "opening channels");
+    let mut opened = 0usize;
+    let mut last_progress = std::time::Instant::now();
+    for batch in specs.chunks(OPEN_BATCH_SIZE) {
+        let results = stream::iter(batch.iter().map(|spec| {
+            let backends = backends.clone();
+            let alias = spec.alias.clone();
+            let reverse = spec.reverse.clone();
+            let src = spec.src.clone();
+            let dst = spec.dst.clone();
+            let dst_key = spec.dst_key.clone();
+            let (capacity, push) = (spec.capacity, spec.push);
+            async move {
+                let backend = backends.get(&src).ok_or_else(|| StartupError::OpenChannel {
+                    alias: src.clone(),
+                    source: maestro_backend::BackendError::Remote("source backend missing during open_channel".into()),
+                })?;
+                let daemon_identifier = backend
+                    .open_channel(&dst_key, capacity, push)
+                    .await
+                    .map_err(|source| StartupError::OpenChannel { alias: alias.clone(), source })?;
+                Ok::<_, StartupError>((alias, reverse, src, dst, capacity, daemon_identifier))
+            }
+        }))
+        .buffer_unordered(OPEN_BATCH_SIZE)
+        .collect::<Vec<_>>()
+        .await;
+
+        // Both directions share one daemon-side identifier; bind each alias and emit a `ChannelOpened` per direction
+        // so `Network::apply` keeps both records. The daemon's own event follows with `source = ""`, idempotent here.
+        for result in results {
+            let (alias, reverse, src, dst, capacity, daemon_identifier) = result?;
+            if let Err(e) = aliases.bind_channel(&alias, &daemon_identifier) {
+                warn!(error = %e, channel = %alias, "channel alias binding rejected");
+            }
+            if let Some(reverse) = &reverse
+                && let Err(e) = aliases.bind_channel(reverse, &daemon_identifier)
+            {
+                warn!(error = %e, channel = %reverse, "reverse channel alias binding rejected");
+            }
             let _ = events_sender.send(NetworkEvent::ChannelOpened {
-                observer: ch.destination.clone(),
-                channel: reverse_alias,
-                source: ch.destination.clone(),
-                destination: ch.source.clone(),
-                capacity: ch.capacity,
+                observer: src.clone(),
+                channel: alias.clone(),
+                source: src.clone(),
+                destination: dst.clone(),
+                capacity,
             });
+            if let Some(reverse) = reverse {
+                let _ = events_sender.send(NetworkEvent::ChannelOpened {
+                    observer: dst.clone(),
+                    channel: reverse,
+                    source: dst.clone(),
+                    destination: src.clone(),
+                    capacity,
+                });
+            }
         }
 
-        opens_since_mine += 1;
-        opened += 1;
+        opened += batch.len();
         if last_progress.elapsed() >= PROGRESS_LOG_INTERVAL {
             info!(opened, total = total_channels, "channel-open progress");
             last_progress = std::time::Instant::now();
         }
-        if opens_since_mine == OPEN_BATCH_SIZE {
-            opens_since_mine = 0;
-            settlement.mine_blocks(confirmation_blocks, None).await.map_err(StartupError::Mine)?;
-            tokio::time::sleep(Duration::from_millis(OPEN_BATCH_SETTLE_MS)).await;
-        }
+        settlement.mine_blocks(confirmation_blocks, None).await.map_err(StartupError::Mine)?;
+        tokio::time::sleep(Duration::from_millis(OPEN_BATCH_SETTLE_MS)).await;
     }
-
-    debug!(count = confirmation_blocks, "mining confirmation blocks");
-    settlement.mine_blocks(confirmation_blocks, None).await.map_err(StartupError::Mine)?;
 
     // Wait until every node's channels are ready to route before returning. See SPEC §10.3.
     let mut expected_channels: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
@@ -384,38 +411,42 @@ where
         while pending.next().await.is_some() {}
     }
 
-    // Per-channel policy. Skip CLN-incompatible fields (cltv/enabled) for CLN sources — otherwise `setchannel` returns
-    // Remote.
-    info!(channels = topology.channels.len(), "applying channel policies");
-    let mut last_progress = std::time::Instant::now();
-    let mut applied = 0usize;
-    for (channel_alias, ch) in &topology.channels {
-        applied += 1;
-        if last_progress.elapsed() >= PROGRESS_LOG_INTERVAL {
-            info!(applied, total = topology.channels.len(), "policy-push progress");
-            last_progress = std::time::Instant::now();
-        }
-        let Some(backend) = backends.get(&ch.source) else {
-            continue;
-        };
-        let Some(daemon_identifier) = aliases.channel_identifier_of(channel_alias) else {
-            continue;
-        };
+    // Per-channel policy, concurrent. Skip CLN-incompatible fields (cltv/enabled) for CLN sources — otherwise
+    // `setchannel` returns Remote.
+    let policy_total = topology.channels.len();
+    info!(channels = policy_total, "applying channel policies");
+    let mut pushes = stream::iter(topology.channels.iter().filter_map(|(channel_alias, ch)| {
+        let backend = backends.get(&ch.source)?;
+        let daemon_identifier = aliases.channel_identifier_of(channel_alias)?;
         let is_cln = matches!(
             topology.nodes.get(&ch.source).map(|n| n.implementation),
             Some(maestro_types::Implementation::Cln)
         );
-        let push = backend.update_policy(
-            &daemon_identifier,
-            Some(ch.policy.fee_base),
-            Some(ch.policy.fee_per_million),
-            Some(ch.policy.htlc_minimum),
-            Some(ch.policy.htlc_maximum),
-            (!is_cln).then_some(ch.policy.cltv_expiry_delta),
-            (!is_cln).then_some(ch.policy.enabled),
-        );
-        if let Err(e) = push.await {
-            warn!(error = %e, channel = channel_alias, "initial policy push warning");
+        let policy = ch.policy.clone();
+        let channel_alias = channel_alias.clone();
+        Some(async move {
+            let push = backend.update_policy(
+                &daemon_identifier,
+                Some(policy.fee_base),
+                Some(policy.fee_per_million),
+                Some(policy.htlc_minimum),
+                Some(policy.htlc_maximum),
+                (!is_cln).then_some(policy.cltv_expiry_delta),
+                (!is_cln).then_some(policy.enabled),
+            );
+            if let Err(e) = push.await {
+                warn!(error = %e, channel = %channel_alias, "initial policy push warning");
+            }
+        })
+    }))
+    .buffer_unordered(BRING_UP_PARALLELISM);
+    let mut applied = 0usize;
+    let mut last_progress = std::time::Instant::now();
+    while pushes.next().await.is_some() {
+        applied += 1;
+        if last_progress.elapsed() >= PROGRESS_LOG_INTERVAL {
+            info!(applied, total = policy_total, "policy-push progress");
+            last_progress = std::time::Instant::now();
         }
     }
 
