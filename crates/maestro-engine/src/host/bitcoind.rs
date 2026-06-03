@@ -72,8 +72,8 @@ pub async fn launch(
             format!("-rpcport={rpc_port}"),
             // Every daemon hits bitcoind on each mined block (worst during the batch-mine); defaults
             // (workqueue 16 / threads 4) overflow → 503 "Work queue depth exceeded". Sized up for the storm.
-            "-rpcworkqueue=1024".into(),
-            "-rpcthreads=64".into(),
+            "-rpcworkqueue=8192".into(),
+            "-rpcthreads=128".into(),
             // Bring-up opens channels sequentially with `minconf=0`, so each `fundchannel` spends the previous open's
             // unconfirmed change. Defaults (25 count / 101 kvB size) trip "too-long-mempool-chain" once a single
             // source has 26+ outgoing channels. Sized for pathological hub-and-spoke topologies at the upper end of

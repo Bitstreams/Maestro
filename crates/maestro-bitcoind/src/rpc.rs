@@ -14,7 +14,8 @@ use tracing::trace;
 
 pub use crate::BitcoindAuth as RpcAuth;
 
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+// Generous: a mine/poll RPC can queue behind the post-mine sync storm. See SPEC §10.3.
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// `Rpc` = bitcoind's error envelope. `Transport` = anything below (DNS/TCP/TLS/HTTP). `Decode` = body didn't parse or
 /// `result` mismatched the caller's `T`. `Timeout` = deadline.
