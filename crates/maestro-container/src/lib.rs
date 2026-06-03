@@ -8,7 +8,7 @@ use bollard::container::{
 use bollard::errors::Error as BollardError;
 use bollard::exec::{CreateExecOptions, StartExecResults};
 use bollard::image::CreateImageOptions;
-use bollard::models::{HostConfig, Mount as BollardMount, MountTypeEnum, PortBinding};
+use bollard::models::{HostConfig, Mount as BollardMount, MountTypeEnum, PortBinding, ResourcesUlimits};
 use futures_util::StreamExt;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -386,6 +386,12 @@ fn build_host_config(spec: &ContainerSpec) -> Result<HostConfig, ContainerError>
         mounts: if mounts.is_empty() { None } else { Some(mounts) },
         port_bindings: if port_bindings.is_empty() { None } else { Some(port_bindings) },
         network_mode: spec.network_mode.clone(),
+        // Containers inherit dockerd's default fd cap, too low for bitcoind's per-node connections at scale. See SPEC §10.2.
+        ulimits: Some(vec![ResourcesUlimits {
+            name: Some("nofile".into()),
+            soft: Some(1_048_576),
+            hard: Some(1_048_576),
+        }]),
         ..Default::default()
     })
 }
