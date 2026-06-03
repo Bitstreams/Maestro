@@ -73,10 +73,11 @@ pub use crate::funding::FundingParams;
 /// burst without saturating either the API socket or the host's file-descriptor budget.
 const BRING_UP_PARALLELISM: usize = 16;
 
-/// LND caps pending channels at ~50 per node (`pendingChansLimit`, funder side). Opens run in rounds — one channel per
-/// source per round — so a round adds ≤1 pending per node; mine every `OPEN_MINE_ROUNDS` rounds to stay under the cap.
-/// See SPEC §10.3.
-const OPEN_MINE_ROUNDS: usize = 45;
+/// Mine every `OPEN_MINE_INTERVAL` channel opens to confirm the funding txs and drain them from the mempool. Each open
+/// spends its source's prior change, so a source's run is one unconfirmed chain rooted in the single funding tx; leave
+/// thousands unconfirmed and bitcoind + the daemons bog down until opens time out. Counting opens (not rounds) bounds
+/// the pile regardless of degree distribution, and keeps every node well under LND's ~50 `pendingChansLimit`. See SPEC §10.3.
+const OPEN_MINE_INTERVAL: usize = 500;
 /// Concurrent opens within a round; each hits a distinct source/daemon, so this just bounds daemon + bitcoind load.
 const OPEN_CONCURRENCY: usize = 32;
 const OPEN_BATCH_SETTLE_MS: u64 = 5_000;
@@ -313,14 +314,14 @@ where
     let total_channels = specs.len();
     info!(channels = total_channels, "opening channels");
     // Group by source; round `r` opens the r-th channel of every source — distinct sources, so concurrent opens never
-    // contend for a source's UTXO. Mine every OPEN_MINE_ROUNDS rounds (each round adds ≤1 pending channel per node).
+    // contend for a source's UTXO. Mine every OPEN_MINE_INTERVAL opens to drain the unconfirmed funding chains.
     let mut by_source: std::collections::BTreeMap<String, Vec<OpenSpec>> = std::collections::BTreeMap::new();
     for spec in specs {
         by_source.entry(spec.src.clone()).or_default().push(spec);
     }
     let rounds = by_source.values().map(Vec::len).max().unwrap_or(0);
     let mut opened = 0usize;
-    let mut rounds_since_mine = 0usize;
+    let mut opens_since_mine = 0usize;
     let mut last_progress = std::time::Instant::now();
     for r in 0..rounds {
         let results = stream::iter(by_source.values().filter_map(|chans| chans.get(r)).map(|spec| {
@@ -379,18 +380,18 @@ where
         }
 
         opened += round_size;
-        rounds_since_mine += 1;
+        opens_since_mine += round_size;
         if last_progress.elapsed() >= PROGRESS_LOG_INTERVAL {
             info!(opened, total = total_channels, "channel-open progress");
             last_progress = std::time::Instant::now();
         }
-        if rounds_since_mine >= OPEN_MINE_ROUNDS {
+        if opens_since_mine >= OPEN_MINE_INTERVAL {
             settlement.mine_blocks(confirmation_blocks, None).await.map_err(StartupError::Mine)?;
             tokio::time::sleep(Duration::from_millis(OPEN_BATCH_SETTLE_MS)).await;
-            rounds_since_mine = 0;
+            opens_since_mine = 0;
         }
     }
-    if rounds_since_mine > 0 {
+    if opens_since_mine > 0 {
         settlement.mine_blocks(confirmation_blocks, None).await.map_err(StartupError::Mine)?;
         tokio::time::sleep(Duration::from_millis(OPEN_BATCH_SETTLE_MS)).await;
     }
