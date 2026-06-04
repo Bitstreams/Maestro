@@ -38,7 +38,9 @@ Definitions for vocabulary used in the SPEC and the other docs. Grouped by famil
 
 **rune.** CLN's authorization token, scoped capability-style. The unrestricted rune created via `lightning-cli createrune` grants every RPC; Maestro requires this.
 
-**askrene.** CLN's modern route-finding plugin. Maintains per-channel `(floor, ceiling)` liquidity bounds learned from past attempts. Maestro queries `askrene-listlayers(layer="auto")` to extract bounds for the belief snapshot.
+**askrene.** CLN's modern route-finding plugin (min-cost-flow solver). Holds per-channel `(floor, ceiling)` liquidity bounds in named *layers*, but askrene never observes payments itself — only the `xpay` command feeds outcomes back (`pay`/`renepay` keep their learning private). Maestro queries `askrene-listlayers` and reads the `xpay` layer(s) to extract bounds for the belief snapshot.
+
+**xpay.** CLN's askrene-backed payment command (the intended successor to `pay`). Maestro sends payments via `xpay` specifically because it reports each attempt's success/failure to askrene, populating the learned bounds the CLN belief snapshot reads. Returns only on full success; failure is an RPC error.
 
 **bookkeeper / `channelsapy`.** CLN plugin that emits a richer `coin_movement` event for accounting purposes. Maestro probes for it at startup; if absent, it falls back to deriving balance deltas from `forward_event` notifications.
 

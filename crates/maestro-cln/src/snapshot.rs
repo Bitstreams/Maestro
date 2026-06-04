@@ -1,8 +1,10 @@
 //! Belief snapshots for CLN. [`snapshot_state`] captures askrene's learned `(floor, ceiling)` bounds and resolves
 //! them to topology channel aliases; [`beliefs_from_state`] later expands each into a `P(success | amount)` curve
 //! under askrene's uniform-prior model. `listchannels` gives per-direction edges; `askrene-listlayers` gives the
-//! `auto`-layer bounds. Missing askrene entry (or older CLN without askrene) defaults bounds to `[0, capacity]`.
-//! See `docs/SPEC.md` §9.4.
+//! learned bounds from the `xpay` layer(s) — the only askrene layers our payments (sent via `xpay`) populate, since
+//! `pay`/`renepay` keep their knowledge out of askrene. A channel direction can carry several constraints across
+//! attempts, so we keep the tightest: floor = max of minimums, ceiling = min of maximums. Missing entry (no
+//! learning yet, or older CLN without askrene) defaults bounds to `[0, capacity]`. See `docs/SPEC.md` §9.4.
 
 use maestro_backend::{AliasMap, BackendError, ChannelBeliefs, ProbabilitySample, SAMPLE_COUNT, linear_sweep};
 use maestro_types::Network;
@@ -43,22 +45,24 @@ pub struct ClnEdge {
     /// Topology channel alias, resolved from the daemon's endpoint pubkeys at capture.
     pub channel: String,
     pub capacity_msat: u64,
-    /// askrene `auto`-layer bounds (msat); default `[0, capacity]` when unlearned.
+    /// askrene learned bounds from the `xpay` layer (msat); default `[0, capacity]` when unlearned.
     pub floor: u64,
     pub ceiling: u64,
 }
 
-/// Fetch raw state (`listchannels` + the `auto` layer) and resolve it to topology aliases — no per-edge curve
-/// compute. See SPEC §8.2.
+/// Fetch raw state (`listchannels` + the `xpay` learned layer) and resolve it to topology aliases — no per-edge
+/// curve compute. See SPEC §8.2.
 pub async fn snapshot_state(
     http: &HttpClient,
     network: &Network,
     aliases: &AliasMap,
 ) -> Result<ClnState, BackendError> {
     let listing: ListChannelsResponse = http.call("listchannels", json!({})).await.map_err(ClnError::Http)?;
-    // askrene-listlayers may not exist on older CLN. Treat any RPC error as "no learned bounds".
-    let bounds = match http.call::<Value>("askrene-listlayers", json!({"layer": "auto"})).await {
-        Ok(v) => parse_auto_layer(&v),
+    // List every layer (no filter): xpay's learned constraints live in the persistent `xpay` layer plus any
+    // per-payment `xpay-<id>` layers. askrene-listlayers may not exist on older CLN — treat any RPC error as
+    // "no learned bounds".
+    let bounds = match http.call::<Value>("askrene-listlayers", json!({})).await {
+        Ok(v) => parse_xpay_layers(&v),
         Err(_) => HashMap::new(),
     };
     Ok(ClnState { edges: resolve_edges(listing.channels, bounds, network, aliases) })
@@ -87,8 +91,15 @@ fn resolve_edges(
         let Some(&channel) = by_endpoints.get(&(source.as_str(), destination.as_str())) else {
             continue;
         };
-        let (floor, ceiling) =
-            bounds.get(&format!("{}/{}", e.short_channel_id, e.direction)).copied().unwrap_or((0, capacity_msat));
+        // A learned bound can leave one side unset (floor `0` / ceiling `u64::MAX`) or exceed capacity; clamp into
+        // `[0, capacity]` and keep floor ≤ ceiling so the expanded curve stays well-formed.
+        let (floor, ceiling) = match bounds.get(&format!("{}/{}", e.short_channel_id, e.direction)) {
+            Some(&(f, c)) => {
+                let ceiling = c.min(capacity_msat);
+                (f.min(ceiling), ceiling)
+            }
+            None => (0, capacity_msat),
+        };
         edges.push(ClnEdge { channel: channel.to_string(), capacity_msat, floor, ceiling });
     }
     edges
@@ -121,21 +132,29 @@ pub(crate) fn askrene_p_success(floor: u64, ceiling: u64, amount: u64) -> f64 {
     }
 }
 
-fn parse_auto_layer(value: &Value) -> HashMap<String, (u64, u64)> {
-    let mut out = HashMap::new();
+/// Merge learned constraints from xpay's askrene layers — the persistent `xpay` layer (public channels) plus any
+/// per-payment `xpay-<id>` layers (local/unannounced). A channel direction can carry several constraints across
+/// attempts, so we keep the tightest bound on each side: floor = max of minimums, ceiling = min of maximums.
+fn parse_xpay_layers(value: &Value) -> HashMap<String, (u64, u64)> {
+    let mut out: HashMap<String, (u64, u64)> = HashMap::new();
     let Some(layers) = value.get("layers").and_then(Value::as_array) else { return out };
     for layer in layers {
-        if layer.get("layer").and_then(Value::as_str) != Some("auto") {
+        let is_xpay =
+            layer.get("layer").and_then(Value::as_str).is_some_and(|name| name == "xpay" || name.starts_with("xpay-"));
+        if !is_xpay {
             continue;
         }
         let Some(constraints) = layer.get("constraints").and_then(Value::as_array) else { continue };
         for c in constraints {
-            let key = key_of(c);
+            let Some(k) = key_of(c) else { continue };
             let min_msat = c.get("minimum_msat").and_then(Value::as_u64).unwrap_or(0);
             let max_msat = c.get("maximum_msat").and_then(Value::as_u64).unwrap_or(u64::MAX);
-            if let Some(k) = key {
-                out.insert(k, (min_msat, max_msat));
-            }
+            out.entry(k)
+                .and_modify(|(floor, ceiling)| {
+                    *floor = (*floor).max(min_msat);
+                    *ceiling = (*ceiling).min(max_msat);
+                })
+                .or_insert((min_msat, max_msat));
         }
     }
     out
@@ -245,43 +264,123 @@ mod tests {
     }
 
     #[test]
-    fn parse_auto_layer_combined_key() {
+    fn parse_xpay_layers_combined_key() {
         let v = serde_json::json!({
             "layers": [{
-                "layer": "auto",
+                "layer": "xpay",
                 "constraints": [
                     { "short_channel_id_dir": "100x1x0/0", "minimum_msat": 50, "maximum_msat": 500 },
                     { "short_channel_id_dir": "100x1x0/1", "minimum_msat": 100 }
                 ]
             }]
         });
-        let m = parse_auto_layer(&v);
+        let m = parse_xpay_layers(&v);
         assert_eq!(m.get("100x1x0/0"), Some(&(50, 500)));
         assert_eq!(m.get("100x1x0/1"), Some(&(100, u64::MAX)));
     }
 
     #[test]
-    fn parse_auto_layer_split_key() {
+    fn parse_xpay_layers_split_key() {
         let v = serde_json::json!({
             "layers": [{
-                "layer": "auto",
+                "layer": "xpay",
                 "constraints": [
                     { "short_channel_id": "100x1x0", "direction": 0, "minimum_msat": 50, "maximum_msat": 500 }
                 ]
             }]
         });
-        let m = parse_auto_layer(&v);
+        let m = parse_xpay_layers(&v);
         assert_eq!(m.get("100x1x0/0"), Some(&(50, 500)));
     }
 
     #[test]
-    fn parse_auto_layer_ignores_other_layers() {
+    fn parse_xpay_layers_ignores_non_xpay_layers() {
+        // The ephemeral `auto.*` layers and any `user` layer are not our learned-liquidity source.
         let v = serde_json::json!({
             "layers": [
-                { "layer": "user", "constraints": [{ "short_channel_id_dir": "1x1x1/0", "minimum_msat": 1 }] },
-                { "layer": "auto", "constraints": [] }
+                { "layer": "auto.localchans", "constraints": [{ "short_channel_id_dir": "1x1x1/0", "minimum_msat": 1 }] },
+                { "layer": "xpay", "constraints": [] }
             ]
         });
-        assert!(parse_auto_layer(&v).is_empty());
+        assert!(parse_xpay_layers(&v).is_empty());
+    }
+
+    #[test]
+    fn parse_xpay_layers_merges_tightest_bounds() {
+        // Several attempts inform the same channel-direction: a success raised the floor, a later failure lowered
+        // the ceiling, and a looser earlier failure is superseded. Keep max-of-mins, min-of-maxes.
+        let v = serde_json::json!({
+            "layers": [{
+                "layer": "xpay",
+                "constraints": [
+                    { "short_channel_id_dir": "100x1x0/0", "minimum_msat": 50 },
+                    { "short_channel_id_dir": "100x1x0/0", "maximum_msat": 900 },
+                    { "short_channel_id_dir": "100x1x0/0", "minimum_msat": 200, "maximum_msat": 800 }
+                ]
+            }]
+        });
+        let m = parse_xpay_layers(&v);
+        assert_eq!(m.get("100x1x0/0"), Some(&(200, 800)));
+    }
+
+    #[test]
+    fn parse_xpay_layers_reads_private_per_payment_layer() {
+        // Local/unannounced channels land in a per-payment `xpay-<id>` layer; merge those too.
+        let v = serde_json::json!({
+            "layers": [
+                { "layer": "xpay-abc123", "constraints": [{ "short_channel_id_dir": "100x1x0/0", "minimum_msat": 70 }] }
+            ]
+        });
+        let m = parse_xpay_layers(&v);
+        assert_eq!(m.get("100x1x0/0"), Some(&(70, u64::MAX)));
+    }
+
+    #[test]
+    fn resolve_edges_clamps_unset_ceiling_to_capacity() {
+        use maestro_types::{Channel, ChannelPolicy};
+
+        let policy = ChannelPolicy {
+            fee_base: 0,
+            fee_per_million: 0,
+            htlc_minimum: 0,
+            htlc_maximum: 0,
+            cltv_expiry_delta: 0,
+            enabled: true,
+            max_accepted_htlcs: 483,
+            max_htlc_value_in_flight: 0,
+        };
+        let mut network = Network::default();
+        network.channels.insert(
+            "ab_f".into(),
+            Channel {
+                identifier: "ab_f".into(),
+                source: "alice".into(),
+                destination: "bob".into(),
+                capacity: 0,
+                balance: 0,
+                forwards_count: 0,
+                closed: false,
+                policy,
+                metadata: HashMap::new(),
+            },
+        );
+        let aliases = AliasMap::new();
+        aliases.bind_node("alice", "pk-alice").unwrap();
+        aliases.bind_node("bob", "pk-bob").unwrap();
+
+        let channels = vec![ListChannelsEntry {
+            short_channel_id: "100x1x0".into(),
+            direction: 0,
+            source: "pk-alice".into(),
+            destination: "pk-bob".into(),
+            amount_msat: Some(1_000_000),
+        }];
+        // Only a floor learned (a success); ceiling defaults to `u64::MAX` and must clamp to capacity.
+        let mut bounds = HashMap::new();
+        bounds.insert("100x1x0/0".to_string(), (300_000u64, u64::MAX));
+
+        let edges = resolve_edges(channels, bounds, &network, &aliases);
+        assert_eq!(edges.len(), 1);
+        assert_eq!((edges[0].floor, edges[0].ceiling), (300_000, 1_000_000));
     }
 }

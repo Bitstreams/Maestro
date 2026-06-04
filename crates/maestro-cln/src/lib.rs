@@ -31,7 +31,7 @@ pub use http::{HttpClient, HttpError};
 
 #[derive(Debug, Clone)]
 pub struct ClnConfig {
-    /// CLNRest rune covering: getinfo, connect, fundchannel, pay, invoice, close, setchannel. Easiest: unrestricted
+    /// CLNRest rune covering: getinfo, connect, fundchannel, xpay, invoice, close, setchannel. Easiest: unrestricted
     /// from `lightning-cli createrune`.
     pub rune: String,
     /// e.g. `http://localhost:3010`. Container needs `clnrest-protocol=http`.
@@ -275,14 +275,14 @@ impl NodeBackend for Cln {
     }
 
     async fn pay_invoice(&self, invoice: &str) -> Result<u64, BackendError> {
-        let response: PayResult = self.http.call("pay", json!({ "bolt11": invoice })).await.map_err(ClnError::Http)?;
-        if response.status != "complete" {
-            return Err(ClnError::BadResponse(format!("pay returned non-complete status: {}", response.status)).into());
-        }
-        let fees = response
-            .amount_sent_msat
-            .checked_sub(response.amount_msat)
-            .ok_or_else(|| ClnError::BadResponse("pay: amount_sent_msat < amount_msat (impossible per spec)".into()))?;
+        // xpay (not `pay`/`renepay`) reports each attempt's outcome back to askrene, so it's the only command
+        // that populates the learned-liquidity layer our belief snapshot reads. See SPEC §9.4.
+        // It returns only on full success — failure surfaces as an RPC error — and carries no `status` field.
+        let response: XpayResult =
+            self.http.call("xpay", json!({ "invstring": invoice })).await.map_err(ClnError::Http)?;
+        let fees = response.amount_sent_msat.checked_sub(response.amount_msat).ok_or_else(|| {
+            ClnError::BadResponse("xpay: amount_sent_msat < amount_msat (impossible per spec)".into())
+        })?;
         Ok(fees)
     }
 
@@ -417,9 +417,10 @@ struct FundChannel {
     channel_identifier: String,
 }
 
+// xpay returns only on full success (failure is an RPC error), so there's no `status` to check; we read the
+// delivered/sent amounts to derive the fee. Extra fields (preimage, parts) are ignored.
 #[derive(Deserialize)]
-struct PayResult {
-    status: String,
+struct XpayResult {
     amount_msat: u64,
     amount_sent_msat: u64,
 }
