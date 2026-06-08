@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- 5-node line: n0(LND)-n1(CLN)-n2(LND)-n3(CLN)-n4(LND). Every channel is fat (5M sat) except the central
+     n2-n3 bottleneck (1M sat -> 500k outbound each way). The only route to n4 runs the whole line, so an 800k-sat
+     payment exceeds the bottleneck and fails AT the remote n2-n3 hop. The sender (n0/LND or n1/CLN) therefore
+     records a learned liquidity bound on an edge it is not an endpoint of: the property the e2e test asserts. -->
+<graphml xmlns="http://graphml.graphdrawing.org/xmlns">
+  <key id="impl" for="node" attr.name="implementation" attr.type="string"/>
+  <key id="cap" for="edge" attr.name="capacity" attr.type="long"/>
+  <key id="bal" for="edge" attr.name="balance" attr.type="long"/>
+  <key id="fb" for="edge" attr.name="fee_base" attr.type="int"/>
+  <key id="fppm" for="edge" attr.name="fee_per_million" attr.type="int"/>
+  <key id="hmin" for="edge" attr.name="htlc_minimum" attr.type="long"/>
+  <key id="hmax" for="edge" attr.name="htlc_maximum" attr.type="long"/>
+  <key id="cltv" for="edge" attr.name="cltv_expiry_delta" attr.type="int"/>
+  <key id="en" for="edge" attr.name="enabled" attr.type="boolean"/>
+  <graph edgedefault="directed">
+    <node id="n0"><data key="impl">lnd</data></node>
+    <node id="n1"><data key="impl">cln</data></node>
+    <node id="n2"><data key="impl">lnd</data></node>
+    <node id="n3"><data key="impl">cln</data></node>
+    <node id="n4"><data key="impl">lnd</data></node>
+    <!-- n0-n1 fat (5M sat) -->
+    <edge id="e0" source="n0" target="n1"><data key="cap">5000000000</data><data key="bal">2500000000</data><data key="fb">1000</data><data key="fppm">100</data><data key="hmin">1000</data><data key="hmax">4950000000</data><data key="cltv">40</data><data key="en">true</data></edge>
+    <edge id="e1" source="n1" target="n0"><data key="cap">5000000000</data><data key="bal">2500000000</data><data key="fb">1000</data><data key="fppm">100</data><data key="hmin">1000</data><data key="hmax">4950000000</data><data key="cltv">40</data><data key="en">true</data></edge>
+    <!-- n1-n2 fat (5M sat) -->
+    <edge id="e2" source="n1" target="n2"><data key="cap">5000000000</data><data key="bal">2500000000</data><data key="fb">1000</data><data key="fppm">100</data><data key="hmin">1000</data><data key="hmax">4950000000</data><data key="cltv">40</data><data key="en">true</data></edge>
+    <edge id="e3" source="n2" target="n1"><data key="cap">5000000000</data><data key="bal">2500000000</data><data key="fb">1000</data><data key="fppm">100</data><data key="hmin">1000</data><data key="hmax">4950000000</data><data key="cltv">40</data><data key="en">true</data></edge>
+    <!-- n2-n3 BOTTLENECK (1M sat -> 500k outbound) -->
+    <edge id="e4" source="n2" target="n3"><data key="cap">1000000000</data><data key="bal">500000000</data><data key="fb">1000</data><data key="fppm">100</data><data key="hmin">1000</data><data key="hmax">990000000</data><data key="cltv">40</data><data key="en">true</data></edge>
+    <edge id="e5" source="n3" target="n2"><data key="cap">1000000000</data><data key="bal">500000000</data><data key="fb">1000</data><data key="fppm">100</data><data key="hmin">1000</data><data key="hmax">990000000</data><data key="cltv">40</data><data key="en">true</data></edge>
+    <!-- n3-n4 fat (5M sat) -->
+    <edge id="e6" source="n3" target="n4"><data key="cap">5000000000</data><data key="bal">2500000000</data><data key="fb">1000</data><data key="fppm">100</data><data key="hmin">1000</data><data key="hmax">4950000000</data><data key="cltv">40</data><data key="en">true</data></edge>
+    <edge id="e7" source="n4" target="n3"><data key="cap">5000000000</data><data key="bal">2500000000</data><data key="fb">1000</data><data key="fppm">100</data><data key="hmin">1000</data><data key="hmax">4950000000</data><data key="cltv">40</data><data key="en">true</data></edge>
+  </graph>
+</graphml>

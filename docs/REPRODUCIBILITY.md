@@ -144,7 +144,7 @@ Keep the bundle minimal. Skip:
 - Node data volumes from the run (anonymous Docker volumes of scratch daemon state, reclaimed by `docker rm -v` on tear-down).
 - Cached Docker images (re-pulled by digest).
 - Cargo lock files separate from the commit (the commit pins them already).
-- The full `results/` directory if it contains other unrelated runs — copy only the one timestamped subdirectory.
+- The full `output/` directory if it contains other unrelated runs — copy only the one timestamped subdirectory.
 
 ---
 
@@ -176,4 +176,4 @@ Tarball it. `result-bundle-<short-name>.tar.zst` keeps well; Zstandard compresse
 - Every run referenced in a discussion with supervisors.
 - Every run you'd be embarrassed to have to re-derive from memory.
 
-For exploratory runs, the timestamp directory under `results/` is enough. Bundles take ~30 seconds to assemble; pay it for results that matter.
+For exploratory runs, the timestamp directory under `output/` is enough. Bundles take ~30 seconds to assemble; pay it for results that matter.

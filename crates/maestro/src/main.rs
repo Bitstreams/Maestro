@@ -6,7 +6,7 @@
 //!   - `reprise` — finish belief snapshots a crashed run left unarchived: offline, no Docker. See SPEC §12.2.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -51,9 +51,9 @@ struct ConductArgs {
     #[arg(long)]
     max_duration: Option<String>,
 
-    /// Override the experiment's output root.
-    #[arg(long)]
-    output_root: Option<PathBuf>,
+    /// Override the experiment's output directory.
+    #[arg(short = 'o', long)]
+    output: Option<PathBuf>,
 
     /// Number of confirmation blocks to mine after channel opens. Default: 6.
     #[arg(long, default_value_t = 6)]
@@ -90,20 +90,6 @@ struct RepriseArgs {
     run_dir: PathBuf,
 }
 
-/// Bare experiment names resolve under `experiments/` so users can pass a bare `foo.yaml` from the repo root.
-/// Explicit relative paths (existing as-given) and absolute paths are left untouched. If neither location exists,
-/// returns the input verbatim so the loader can surface the original "not found" error.
-fn resolve_experiment_path(path: &Path) -> PathBuf {
-    if path.is_absolute() || path.exists() {
-        return path.to_path_buf();
-    }
-    let in_experiments = Path::new("experiments").join(path);
-    if in_experiments.exists() {
-        return in_experiments;
-    }
-    path.to_path_buf()
-}
-
 fn main() -> ExitCode {
     let cli = Cli::parse();
 
@@ -126,12 +112,12 @@ fn main() -> ExitCode {
 /// Install a tracing subscriber that fans out to stdout and `maestro.log` in the per-run dir. Returns the dir so the
 /// caller can stamp the events.jsonl path against the same timestamp. File writes block the runtime through a
 /// `Mutex<File>`; INFO-level volume is low enough that this hasn't been an issue.
-fn init_run_logging(experiment: &maestro_experiment::Experiment, output_root_override: Option<&PathBuf>) -> PathBuf {
+fn init_run_logging(experiment: &maestro_experiment::Experiment, output_override: Option<&PathBuf>) -> PathBuf {
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
     use tracing_subscriber::{EnvFilter, fmt};
 
-    let root = output_root_override.cloned().unwrap_or_else(|| experiment.output.root.clone());
+    let root = output_override.cloned().unwrap_or_else(|| experiment.output.root.clone());
     let ts = chrono::Utc::now().format("%Y-%m-%dT%H-%M-%SZ").to_string();
     let run_dir = root.join(&experiment.name).join(ts);
     if let Err(e) = std::fs::create_dir_all(&run_dir) {
@@ -179,9 +165,7 @@ fn run_dry(args: &ConductArgs) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-async fn conduct(mut args: ConductArgs) -> ExitCode {
-    args.experiment = resolve_experiment_path(&args.experiment);
-
+async fn conduct(args: ConductArgs) -> ExitCode {
     let max_duration = match args.max_duration.as_ref() {
         None => None,
         Some(s) => match parse_duration(s) {
@@ -207,7 +191,7 @@ async fn conduct(mut args: ConductArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let run_dir = init_run_logging(&experiment, args.output_root.as_ref());
+    let run_dir = init_run_logging(&experiment, args.output.as_ref());
     info!(version = VERSION, "maestro starting");
     println!("run dir: {}", run_dir.display());
 

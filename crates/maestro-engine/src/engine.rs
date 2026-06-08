@@ -76,24 +76,14 @@ pub struct RunSummary {
     pub timed_out: bool,
 }
 
-/// Resolve `topology.source` from an experiment YAML to an on-disk path. Order:
-/// 1. Absolute: use verbatim.
-/// 2. Relative to the experiment YAML's parent dir (canonical co-location).
-/// 3. Fallback to `topologies/<source>` relative to CWD (so split layouts work without `..` paths).
-/// 4. Otherwise return form (2) so the loader's "not found" error names the most likely intent.
+/// Resolve `topology.source` from an experiment YAML to an on-disk path: absolute paths verbatim, otherwise relative
+/// to the experiment YAML's parent dir (canonical co-location). A missing file surfaces as the loader's "not found"
+/// error on that path.
 pub fn resolve_topology_path(experiment_path: &Path, source: &Path) -> PathBuf {
     if source.is_absolute() {
         return source.to_path_buf();
     }
-    let parent_relative = experiment_path.parent().unwrap_or_else(|| Path::new(".")).join(source);
-    if parent_relative.exists() {
-        return parent_relative;
-    }
-    let in_topologies = Path::new("topologies").join(source);
-    if in_topologies.exists() {
-        return in_topologies;
-    }
-    parent_relative
+    experiment_path.parent().unwrap_or_else(|| Path::new(".")).join(source)
 }
 
 /// Loaded artifacts; work happens in `run()`.
@@ -113,7 +103,7 @@ impl Engine {
         Ok(Self { experiment, topology, config })
     }
 
-    /// Where `events.jsonl` lands. Either the override or `<output_root>/<exp_name>/<utc-ts>/events.jsonl`. Also
+    /// Where `events.jsonl` lands. Either the override or `<output.root>/<exp_name>/<utc-ts>/events.jsonl`. Also
     /// creates the parent dir; failure is logged, not fatal (the writer-open call below surfaces it).
     fn resolve_events_path(&self) -> PathBuf {
         let path = self.config.events_path_override.clone().unwrap_or_else(|| {

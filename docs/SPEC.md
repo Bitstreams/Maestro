@@ -253,7 +253,7 @@ tags:                      # optional
   - <string>
 seed: <u64>
 output:
-  root: <path>             # default ./results
+  root: <path>             # default ./output
 topology:
   source: <path>           # relative to the experiment file's directory
 run:
@@ -860,7 +860,7 @@ The `maestro` binary dispatches on a subcommand: `conduct` loads inputs and runs
 ```
 maestro conduct <path>
         [--max-duration <duration>]
-        [--output-root <path>]
+        [-o, --output <path>]
         [--confirmation-blocks <u32>]      # default 6
         [--fund-multiplier <f64>]          # default 2.0
         [--fund-floor <msat>]              # default 100_000_000

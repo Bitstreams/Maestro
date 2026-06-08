@@ -1,10 +1,7 @@
-# Required secrets:
-#   DEPLOY_SSH_PRIVATE_KEY  (passphraseless PEM)
-#   DEPLOY_KNOWN_HOSTS
-#   DEPLOY_SSH_USER
-#   DEPLOY_SSH_HOST
-#
-# Server: deploy user needs NOPASSWD sudo on /usr/bin/install.
+# Deploy a release onto the Ubuntu server (pull + install the published binary):
+#   gh release download --repo Bitstreams/Maestro --pattern maestro -O /tmp/maestro
+#   sudo install -m 0755 /tmp/maestro /usr/local/bin/maestro
+# Prerequisites + one-time machine setup: docs/DEPLOYMENT.md
 
 name: CI/CD
 
@@ -49,9 +46,25 @@ jobs:
       - name: test
         run: cargo test --workspace --locked
 
-  deploy:
-    name: Deploy
-    needs: test
+  e2e:
+    name: E2E (Docker)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: gated e2e (docker)
+        run: cargo test -p maestro --locked -- --ignored
+
+  release:
+    name: Release
+    needs: [test, e2e]
     if: |
       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       github.event_name == 'workflow_dispatch'
@@ -59,7 +72,7 @@ jobs:
     permissions:
       contents: write
     concurrency:
-      group: deploy-main
+      group: release-main
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
@@ -73,46 +86,18 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --bin maestro
 
-      - name: Configure SSH
+      - name: Publish GitHub Release
         env:
-          DEPLOY_SSH_PRIVATE_KEY: ${{ secrets.DEPLOY_SSH_PRIVATE_KEY }}
-          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
-        run: |
-          set -euo pipefail
-          mkdir -p ~/.ssh
-          chmod 700 ~/.ssh
-          printf '%s\n' "$DEPLOY_SSH_PRIVATE_KEY" > ~/.ssh/id_deploy
-          chmod 600 ~/.ssh/id_deploy
-          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
-          chmod 644 ~/.ssh/known_hosts
-
-      - name: Upload and install binary
-        env:
-          DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
-          DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
-        run: |
-          set -euo pipefail
-          target="${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}"
-
-          scp -i ~/.ssh/id_deploy -o StrictHostKeyChecking=yes \
-            target/release/maestro "$target:/tmp/maestro.new"
-
-          ssh -i ~/.ssh/id_deploy -o StrictHostKeyChecking=yes "$target" bash -s <<'REMOTE'
-          set -euo pipefail
-          sudo install -m 0755 -o root -g root /tmp/maestro.new /usr/local/bin/maestro
-          rm -f /tmp/maestro.new
-          /usr/local/bin/maestro --help >/dev/null
-          echo "Deployed: $(/usr/local/bin/maestro --version 2>/dev/null || echo 'maestro (no --version)')"
-          REMOTE
-
-      - name: Tag the deployed commit with the semver
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           ver=$(./target/release/maestro --version | awk '{print $2}')
-          if git rev-parse "v$ver" >/dev/null 2>&1; then
-            echo "tag v$ver already exists — version unchanged, skipping"
+          if gh release view "v$ver" >/dev/null 2>&1; then
+            echo "release v$ver already exists — version unchanged, skipping"
           else
-            git tag "v$ver"
-            git push origin "v$ver"
-            echo "tagged v$ver"
+            gh release create "v$ver" target/release/maestro \
+              --title "v$ver" \
+              --target "$GITHUB_SHA" \
+              --generate-notes
+            echo "released v$ver"
           fi

@@ -37,7 +37,7 @@ impl Default for Output {
 }
 
 fn default_output_root() -> PathBuf {
-    PathBuf::from("./results")
+    PathBuf::from("./output")
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -303,7 +303,7 @@ run:
         let exp = parse_str(full_yaml()).unwrap();
         assert_eq!(exp.name, "example");
         assert_eq!(exp.run.tasks.len(), 2);
-        assert_eq!(exp.output.root, PathBuf::from("./results"));
+        assert_eq!(exp.output.root, PathBuf::from("./output"));
     }
 
     #[test]
@@ -472,6 +472,6 @@ run:
     #[test]
     fn applies_default_output() {
         let exp = crate::test_support::parse_str(full_yaml()).unwrap();
-        assert_eq!(exp.output.root, PathBuf::from("./results"));
+        assert_eq!(exp.output.root, PathBuf::from("./output"));
     }
 }

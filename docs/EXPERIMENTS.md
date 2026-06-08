@@ -16,7 +16,7 @@ tags: [..., ...]              # optional, free-form
 seed: <u64>                   # the only seed input; all RNGs derive from it
 
 output:
-  root: ./results             # optional, default shown
+  root: ./output             # optional, default shown
 
 topology:
   source: <path>              # relative to this experiment file
@@ -28,7 +28,7 @@ run:
 
 The output directory is `<output.root>/<name>/<utc_iso8601>/`. The timestamp is resolved at engine startup; no template placeholders are supported.
 
-Topology paths are resolved against the experiment file's directory first, then against `topologies/` as a fallback.
+Topology paths are resolved relative to the experiment file's directory (co-location).
 
 ---
 
@@ -42,7 +42,7 @@ name: tiny_smoke
 seed: 42
 
 topology:
-  source: tiny_topology.graphml
+  source: topology.graphml
 
 run:
   tasks:
@@ -69,7 +69,7 @@ run:
           target: all
 ```
 
-Insert a `wait` between the bring-up snapshot and the payment if you hit a "channel not ready" race — see `experiments/tiny_experiment_delay.yaml`.
+Insert a `wait` between the bring-up snapshot and the payment if you hit a "channel not ready" race.
 
 ---
 
@@ -371,7 +371,7 @@ Consequence: if you're A/B-testing a single parameter, change only that paramete
 
 ### 8.8 Topology references
 
-`topology.source` is resolved relative to the experiment YAML's directory first, then against the `topologies/` directory in the project root. Symlinks work. If the file is in a sibling directory, use `../<dir>/<file>.graphml`.
+`topology.source` is resolved relative to the experiment YAML's directory. Symlinks work. If the file is in a sibling directory, use `../<dir>/<file>.graphml`.
 
 ---
 
@@ -381,7 +381,7 @@ Use `--dry-run` to validate experiment + topology and exit without touching Dock
 
 ```bash
 cargo run --release --bin maestro -- conduct \
-  experiments/my_experiment.yaml \
+  path/to/my_experiment.yaml \
   --dry-run
 ```
 
@@ -391,4 +391,4 @@ The validator runs the rules in SPEC §5.8. Action-target semantic checks (ident
 
 ## 10. Where to put new patterns
 
-If you arrive at a pattern that's likely to be reused, add it here rather than letting it live as a one-off `<name>.yaml`. The `experiments/` directory is for actual experiment runs; this file is for the design vocabulary. Cross-reference the experiments directory from here when a recipe has a real fixture (e.g. `tiny_experiment.yaml` is the smoke test fixture for §2).
+If you arrive at a pattern that's likely to be reused, add it here rather than letting it live as a one-off `<name>.yaml` — this file is the design vocabulary, not a fixture store; experiments live wherever you point `maestro conduct`. The repo's own end-to-end fixture is [`crates/maestro/tests/fixtures/learned_liquidity/`](../crates/maestro/tests/fixtures/learned_liquidity), run by `cargo test -p maestro -- --ignored`.

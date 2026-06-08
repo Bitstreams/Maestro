@@ -15,7 +15,7 @@ Per run, in the **output directory**:
 └── <snapshot_task>/            # one directory per snapshot action
 ```
 
-`output.root` defaults to `./results`. Each `snapshot` action writes one **`<snapshot_task>.tar.gzip`** archive at the top level of the output directory — `topology.json` + `state/` captured live, `beliefs/` + `brier_scores.jsonl` added after teardown, then the lot packed into the archive; see §3. `maestro.log` is `tracing` output, diagnostic, not for analysis.
+`output.root` defaults to `./output`. Each `snapshot` action writes one **`<snapshot_task>.tar.gzip`** archive at the top level of the output directory — `topology.json` + `state/` captured live, `beliefs/` + `brier_scores.jsonl` added after teardown, then the lot packed into the archive; see §3. `maestro.log` is `tracing` output, diagnostic, not for analysis.
 
 ---
 
@@ -287,7 +287,7 @@ Belief curves are computed and archived only after the *whole* experiment finish
 maestro reprise <run-dir>
 ```
 
-Point it at the **run directory** — `<output-root>/<experiment>/<timestamp>/`, the one holding `events.jsonl` — not the output root. It scans that directory's immediate children, treats every `<task>/` that still holds a `topology.json` as unfinished (a finished task is a `<task>.tar.gzip` with no directory beside it), and replays the same belief pass + archive over each, logging discovery, per-task progress, and a `finished=N total=M` summary. Pointing it one level too high finds nothing and reports `total=0`.
+Point it at the **run directory** — `<output.root>/<experiment>/<timestamp>/`, the one holding `events.jsonl` — not the output root. It scans that directory's immediate children, treats every `<task>/` that still holds a `topology.json` as unfinished (a finished task is a `<task>.tar.gzip` with no directory beside it), and replays the same belief pass + archive over each, logging discovery, per-task progress, and a `finished=N total=M` summary. Pointing it one level too high finds nothing and reports `total=0`.
 
 It is safe to re-run. A `<task>/` directory is removed only after its archive is fully written, so if `reprise` itself is interrupted, run it again: it picks up the directories still present and overwrites any half-written archive.
 

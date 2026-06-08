@@ -1,0 +1,67 @@
+schema_version: 1
+name: learned_liquidity
+description: >
+  5-node line n0(LND)-n1(CLN)-n2(LND)-n3(CLN)-n4(LND) with a tight n2-n3 bottleneck (1M sat -> 500k outbound).
+  800k-sat payments to n4 can only route along the line, exceed the bottleneck, and fail AT the remote n2-n3 hop,
+  so the sender records a learned liquidity bound on an edge it does not own. snapshot_after must show that remote
+  learning for both stacks: n0 (LND Mission Control) and n1 (CLN askrene).
+seed: 7
+
+topology:
+  source: topology.graphml
+
+run:
+  tasks:
+    - name: snapshot_baseline
+      action:
+        snapshot:
+          target: all
+
+    - name: settle_gossip
+      start:
+        after: snapshot_baseline
+      action:
+        wait:
+          duration: 120s
+
+    # n0 (LND) -> n4: the only route is the whole line; 800k exceeds the 500k n2-n3 bottleneck and fails at that
+    # remote hop, so n0's Mission Control records a ceiling on n2->n3 (an edge n0 is not an endpoint of).
+    - name: lnd_n0_to_n4
+      start:
+        after: settle_gossip
+      action:
+        payment:
+          source: n0
+          destination: n4
+          amount:
+            constant: 800000000
+          rate: 2 per 1s
+          count: 5
+
+    # n1 (CLN) -> n4: same remote bottleneck; gives askrene a remote ceiling on n2->n3. Sequential so both payment
+    # streams have finished before settle_payments fires.
+    - name: cln_n1_to_n4
+      start:
+        after: lnd_n0_to_n4
+      action:
+        payment:
+          source: n1
+          destination: n4
+          amount:
+            constant: 800000000
+          rate: 2 per 1s
+          count: 5
+
+    - name: settle_payments
+      start:
+        after: cln_n1_to_n4
+      action:
+        wait:
+          duration: 30s
+
+    - name: snapshot_after
+      start:
+        after: settle_payments
+      action:
+        snapshot:
+          target: all
