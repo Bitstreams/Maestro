@@ -342,8 +342,8 @@ impl NodeBackend for Lnd {
                 "payment_request": invoice,
                 "timeout_seconds": 60,
                 "no_inflight_updates": true,
-                // Unconstrained for experiments; engine tracks fees via metrics.
-                "fee_limit_msat": "0",
+                // `fee_limit_msat: 0` is zero-fee routes only (direct/1-hop), not unlimited; max int = no limit.
+                "fee_limit_msat": "9223372036854775807",
             }))
             .send()
             .await
