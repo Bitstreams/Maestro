@@ -94,7 +94,7 @@ run:
 | `open_channel`      | Open a channel between two aliases. | `source`, `destination`, `capacity` | — |
 | `close_channel`     | `cooperative` = mutual close; `unilateral` = force-close. | `identifier` | `kind` |
 | `set_channel_policy`| Update fees/CLTV/HTLC bounds/enabled on matched channels. | `target` | every policy field optional |
-| `snapshot`          | Capture ground truth, per-observer probability curves, and per-(observer, edge) Brier + hop distance into `<task>/{topology,beliefs,brier}.json`; drops a `graph_snapshot` pointer into `events.jsonl`. | `target` | — |
+| `snapshot`          | Capture ground truth, per-observer probability curves, and per-(observer, edge) Brier + hop distance into a `<task>.tar.gzip` archive (`topology.json`, `state/`, `beliefs/`, `brier_scores.jsonl`); drops a `graph_snapshot` pointer into `events.jsonl`. | `target` | — |
 
 ### Targets
 
@@ -165,22 +165,26 @@ Edge attributes (loader keys): `capacity`, `balance`, `fee_base`, `fee_per_milli
 | `peer_connected` / `peer_disconnected`      | LND peer events |
 | `policy_changed`                            | not currently emitted; reserved |
 | `block_mined`                               | bitcoind chain notifications |
-| `graph_snapshot`                            | `Snapshot` action — pointer (`task`, `path`) to the per-task `<task>/` directory next to `events.jsonl` |
+| `graph_snapshot`                            | `Snapshot` action — pointer (`task`, `path`) to the per-task `<task>.tar.gzip` archive next to `events.jsonl` |
 | `payment_attempted` / `payment_settled` / `payment_failed` / `invoice_created` | `Payment` action handler |
 
 `maestro.log` carries the tracing-subscriber output (INFO + WARN + ERROR) for the same run.
 
 ## Snapshots
 
-Each `snapshot` action writes three sibling JSON files into `./results/<exp>/<utc-ts>/<task-name>/`; `events.jsonl` carries a `graph_snapshot { task, path }` pointer so the timeline lines up. All three share the same `task` + `timestamp` header — each file is self-describing.
+Each `snapshot` action captures into a `<task>/` directory next to `events.jsonl`, then packs it into a gzipped `<task>.tar.gzip` archive and removes the directory; `events.jsonl` carries a `graph_snapshot { task, path }` pointer to that archive so the timeline lines up. `topology.json` + `state/` are written live at capture (instant); `beliefs/` + `brier_scores.jsonl` are filled after teardown. Files share the same `task` + `timestamp` header (also recoverable from `topology.json`).
 
 ```
 <run-dir>/
   events.jsonl
-  <task-name>/
-    topology.json   # ground truth: { task, timestamp, topology: Network }
-    beliefs.json    # raw curves: { task, timestamp, beliefs: { <observer>: { <channel>: [{amount,probability}, ...] } } }
-    brier.json      # per (observer, edge) score + distance + kind (see below)
+  <task>.tar.gzip            # gzipped archive — unpacks to the <task>/ tree below
+<task>/
+  topology.json             # ground truth: { task, timestamp, topology: Network }
+  state/
+    <observer>.{lnd,cln}state  # raw daemon model, alias-keyed — the compact generator of the curves
+  beliefs/
+    <observer>.json         # per-observer curves: { task, timestamp, observer, beliefs: { <channel>: [{amount,probability}, ...] } }
+  brier_scores.jsonl        # one { observer, brier: { <channel>: { brier, distance, kind } } } per line
 ```
 
 `timestamp` is seconds since experiment start (same clock as `events.jsonl`). `topology` is the engine's `Network` at capture time, with each backend's authoritative local-balance overlaid for internal consistency. `balance > capacity` violations are clamped to `capacity` with a `warn` — treat the warn, not the file, as the signal.
@@ -196,7 +200,7 @@ Sweep is linear-uniform: 100 samples evenly spaced across `(0, capacity)`, i.e. 
 
 ### Brier + distance
 
-`brier.json` shape: `{ task, timestamp, brier: { <observer>: { <channel>: { brier, distance, kind } } } }`. Each entry holds:
+`brier_scores.jsonl` is one JSON object per line, one line per observer: `{ observer, brier: { <channel>: { brier, distance, kind } } }` (`task`/`timestamp` are shared, in `topology.json`). Each Brier entry holds:
 
 - **`brier`** (f64, [0,1]): mean squared error between the observer's per-amount probability and the ground-truth outcome `1 if amount < balance else 0`. Strict less-than matches askrene's `P = 0 at amount ≥ ceiling` boundary.
 - **`distance`** (u32 or null): hop count to the nearer endpoint, `min(hops(observer, source), hops(observer, destination))`. BFS includes **closed channels** so distance survives `close_channel` — for the currently-routable view, re-derive from `topology.channels` filtered by `!closed`.

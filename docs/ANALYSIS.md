@@ -15,7 +15,7 @@ Per run, in the **output directory**:
 └── <snapshot_task>/            # one directory per snapshot action
 ```
 
-`output.root` defaults to `./results`. Each `snapshot` action writes one **`<snapshot_task>.tar.gzip`** archive at the top level of the output directory — `topology.json` + `state/` captured live, `observers/` added after teardown, then the lot packed into the archive; see §3. `maestro.log` is `tracing` output, diagnostic, not for analysis.
+`output.root` defaults to `./results`. Each `snapshot` action writes one **`<snapshot_task>.tar.gzip`** archive at the top level of the output directory — `topology.json` + `state/` captured live, `beliefs/` + `brier_scores.jsonl` added after teardown, then the lot packed into the archive; see §3. `maestro.log` is `tracing` output, diagnostic, not for analysis.
 
 ---
 
@@ -145,7 +145,7 @@ Typical alignment:
 jq -c 'select(.kind == "graph_snapshot") | {task, timestamp, path}' $EVENTS
 ```
 
-Then for each `task`, unpack `<output-dir>/<task>.tar.gzip` (see §3 for layout: `topology.json`, `observers/<observer>.json`, and the raw `state/` files).
+Then for each `task`, unpack `<output-dir>/<task>.tar.gzip` (see §3 for layout: `topology.json`, `beliefs/<observer>.json`, `brier_scores.jsonl`, and the raw `state/` files).
 
 ---
 
@@ -158,11 +158,12 @@ For each `snapshot` action, a gzipped tarball `<output-dir>/<task>.tar.gzip` tha
 ├── topology.json                   # ground truth at capture time
 ├── state/
 │   └── <observer>.{lnd,cln}state   # raw learned model per observer, alias-keyed (the compact generator)
-└── observers/
-    └── <observer>.json             # per-observer belief curves + Brier
+├── beliefs/
+│   └── <observer>.json             # per-observer belief curves (the large half)
+└── brier_scores.jsonl              # one {observer, brier} object per line (the small half)
 ```
 
-`topology.json` and `state/` are written live at capture (instant, no per-edge compute). `observers/` is filled **after teardown** — the engine expands each `.{lnd,cln}state` into curves and Brier-scores it then, streaming one observer at a time so memory stays bounded (SPEC §12.2). Once `observers/` is written, the whole `<task>/` directory is packed into `<task>.tar.gzip` and the directory is removed. All files share `task` and `timestamp` headers from the same `Instant`.
+`topology.json` and `state/` are written live at capture (instant, no per-edge compute). `beliefs/` and `brier_scores.jsonl` are filled **after teardown** — the engine expands each `.{lnd,cln}state` into curves and Brier-scores it then, streaming one observer at a time so memory stays bounded (SPEC §12.2). Once they're written, the whole `<task>/` directory is packed into `<task>.tar.gzip` and the directory is removed. `topology.json` and the per-observer `beliefs/` files carry `task` and `timestamp` headers from the same `Instant`; `brier_scores.jsonl` lines omit them (shared, in `topology.json`).
 
 That post-teardown pass runs once, after the whole experiment — so a crash at any point leaves every snapshot captured so far as a bare `<task>/` directory (no `<task>.tar.gzip` beside it); recover those offline with `maestro reprise` (see §3.7).
 
@@ -171,8 +172,8 @@ That post-teardown pass runs once, after the whole experiment — so a crash at 
 Unpack first, then read any file:
 
 ```bash
-tar xzf <task>.tar.gzip            # → <task>/{topology.json,state/,observers/}
-jq '.beliefs | keys | length' <task>/observers/<observer>.json
+tar xzf <task>.tar.gzip            # → <task>/{topology.json,state/,beliefs/,brier_scores.jsonl}
+jq '.beliefs | keys | length' <task>/beliefs/<observer>.json
 ```
 
 In Python, read straight from the archive — no temp files:
@@ -180,11 +181,15 @@ In Python, read straight from the archive — no temp files:
 ```python
 import json, tarfile
 with tarfile.open(f"{task}.tar.gzip") as t:
-    doc = json.load(t.extractfile(f"{task}/observers/{observer}.json"))
-beliefs, brier = doc["beliefs"], doc["brier"]
+    # beliefs are per-observer (large) — read just the one you need
+    beliefs = json.load(t.extractfile(f"{task}/beliefs/{observer}.json"))["beliefs"]
+    # brier_scores.jsonl is small — one {observer, brier} per line; read them all at once
+    brier_by_observer = {r["observer"]: r["brier"]
+                         for r in map(json.loads, t.extractfile(f"{task}/brier_scores.jsonl"))}
+brier = brier_by_observer[observer]
 ```
 
-The raw `.{lnd,cln}state` files are retained inside the archive and keyed by topology channel alias, so after unpacking the curves can be re-derived offline with the same ports (`maestro_lnd::beliefs_from_state` / `maestro_cln::beliefs_from_state`) and joined straight to `topology.json` — no alias map, no re-running the fleet. `state/` is the irreducible capture; `observers/` is derived.
+The raw `.{lnd,cln}state` files are retained inside the archive and keyed by topology channel alias, so after unpacking the curves can be re-derived offline with the same ports (`maestro_lnd::beliefs_from_state` / `maestro_cln::beliefs_from_state`) and joined straight to `topology.json` — no alias map, no re-running the fleet. `state/` is the irreducible capture; `beliefs/` and `brier_scores.jsonl` are derived.
 
 ### 3.1 topology.json
 
@@ -205,9 +210,9 @@ The raw `.{lnd,cln}state` files are retained inside the archive and keyed by top
 
 Each Lightning channel is two `channels` entries; the partner is the unique one with swapped `source`/`destination`.
 
-### 3.2 observers/&lt;observer&gt;.json
+### 3.2 beliefs/&lt;observer&gt;.json
 
-One file per observer, carrying both its belief curves and its Brier scores:
+One file per observer — the belief curves, the large half of the snapshot (kept per-observer so you load only the ones you need):
 
 ```json
 {
@@ -219,14 +224,19 @@ One file per observer, carrying both its belief curves and its Brier scores:
       { "amount": <u64>, "probability": <f64> },
       ...                            // 100 samples per channel
     ]
-  },
-  "brier": {
-    "<channel>": { "brier": <f64>, "distance": <u32|null>, "kind": "matched|phantom|unknown" }
   }
 }
 ```
 
 `beliefs`: 100 amounts per channel on the shared linear sweep (SPEC §13.1); endpoints (`0`, `capacity`) are excluded as structurally saturated. CLN curves come from askrene's per-direction `(floor, ceiling)` bounds, LND from the bimodal estimator over Mission Control history — both on the same grid, so cross-implementation comparison is by sample index.
+
+### 3.3 brier_scores.jsonl
+
+One JSON object per line, one line per observer — the small half, aggregated into a single file so you read every observer's scores in one extraction (and `jq` streams it natively). `task`/`timestamp` are shared and live in `topology.json`.
+
+```json
+{ "observer": "<observer>", "brier": { "<channel>": { "brier": <f64>, "distance": <u32|null>, "kind": "matched|phantom|unknown" } } }
+```
 
 `brier`: mean squared error over the 100-sample grid. `distance` is hop count from observer to the nearer endpoint, BFS over **all** channels (closed included) — survives `close_channel`. `kind` partitions the (has-curve × edge-exists) table; see SPEC §13.2.
 
@@ -245,18 +255,15 @@ One file per observer, carrying both its belief curves and its Brier scores:
 For a `Wait` + `Snapshot` loop producing N snapshots:
 
 ```bash
-# For each snapshot observer, mean matched Brier (one file per observer)
-for f in <run_dir>/snapshot_*/observers/*.json; do
-  jq '{
-    task: .task,
-    timestamp: .timestamp,
-    observer: .observer,
-    mean_matched: ([.brier[] | select(.kind == "matched") | .brier] | add / length),
-    n_matched:    [.brier[] | select(.kind == "matched")] | length,
-    n_phantom:    [.brier[] | select(.kind == "phantom")] | length,
-    n_unknown:    [.brier[] | select(.kind == "unknown")] | length,
-  }' "$f"
-done | jq -s '.'
+# brier_scores.jsonl already has one line per observer, so jq streams it directly (per task):
+jq -c '{
+  observer: .observer,
+  mean_matched: ([.brier[] | select(.kind == "matched") | .brier] | add / length),
+  n_matched:    [.brier[] | select(.kind == "matched")] | length,
+  n_phantom:    [.brier[] | select(.kind == "phantom")] | length,
+  n_unknown:    [.brier[] | select(.kind == "unknown")] | length,
+}' <task>/brier_scores.jsonl | jq -s '.'
+# Over time: repeat per task and tag each row with that task's `timestamp` from its topology.json.
 ```
 
 Bucketed by `(timestamp, observer)`, this gives you the drift trajectory. Hold the kind mix constant when comparing across snapshots — if the topology changed between snapshots (`open_channel`, `close_channel`, `add_node`), the mix moves and the headline number drifts for reasons other than belief quality.
@@ -265,10 +272,10 @@ Bucketed by `(timestamp, observer)`, this gives you the drift trajectory. Hold t
 
 For one `(observer, channel)`:
 
-- `observers/<observer>.json` `.beliefs[channel]` gives `[(amount_k, P_k)]_{k=0..99}`.
+- `beliefs/<observer>.json` `.beliefs[channel]` gives `[(amount_k, P_k)]_{k=0..99}`.
 - `topology.json.channels[channel].balance` gives ground-truth `B`.
 - Outcome at sample `k`: `1 if amount_k < B else 0` (strict less-than matches askrene's `P = 0 at amount ≥ ceiling` boundary).
-- Brier per sample: `(P_k - outcome_k)²`. Mean over `k` = `.brier[channel].brier` in the same file.
+- Brier per sample: `(P_k - outcome_k)²`. Mean over `k` = the channel's `brier` on that observer's line in `brier_scores.jsonl`.
 
 The strict inequality matters at the boundary. If you re-derive Brier from beliefs + topology, use `<` not `≤`.
 

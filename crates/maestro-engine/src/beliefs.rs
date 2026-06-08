@@ -69,6 +69,9 @@ async fn compute_dir(dir: &Path, writer: &SnapshotWriter) -> std::io::Result<()>
     let adjacency = Adjacency::build(&topology);
 
     let mut entries = tokio::fs::read_dir(dir.join("state")).await?;
+    // Start the per-task Brier file fresh before the streaming appends, so an offline `reprise` re-run of a crashed
+    // task doesn't append onto a partial file.
+    writer.reset_brier(dir).await?;
     let mut done = 0usize;
     let mut last_log = Instant::now();
     while let Some(entry) = entries.next_entry().await? {
@@ -88,7 +91,8 @@ async fn compute_dir(dir: &Path, writer: &SnapshotWriter) -> std::io::Result<()>
         };
         let Some(beliefs) = expand(&ext, &json, &observer) else { continue };
         let brier = score_observer(&observer, &beliefs, &topology, &adjacency);
-        writer.write_observer(dir, &observer, timestamp, &beliefs, &brier).await?;
+        writer.write_beliefs(dir, &observer, timestamp, &beliefs).await?;
+        writer.append_brier(dir, &observer, &brier).await?;
         // `beliefs` and `brier` drop here — freed before the next observer is read.
         done += 1;
         if last_log.elapsed() >= PROGRESS_INTERVAL {

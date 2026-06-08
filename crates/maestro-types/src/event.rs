@@ -56,9 +56,8 @@ pub enum NetworkEvent {
         hash: String,
         height: u64,
     },
-    /// Pointer to the `<task>/` directory written by the `Snapshot` action (`topology.json` + `beliefs.json` +
-    /// `brier.json`). One event per snapshot firing; keeps `events.jsonl` lightweight while the heavy artifacts live
-    /// on disk.
+    /// Pointer to the `<task>.tar.gzip` archive written by the `Snapshot` action (on-disk layout: SPEC §12.2). One
+    /// event per snapshot firing; keeps `events.jsonl` lightweight while the heavy artifacts live on disk.
     GraphSnapshot {
         observer: String,
         task: String,

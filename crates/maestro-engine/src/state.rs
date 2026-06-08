@@ -464,7 +464,7 @@ mod tests {
     /// `network.channels` entries keyed by the raw daemon identifier (e.g. LND's `funding_txid:0` channel
     /// point or CLN's 32-byte BOLT 2 `channel_id`) before `startup`/`OpenChannel` lands its synthetic
     /// alias-keyed record.
-    /// Symptoms downstream: hex-keyed entries in `brier.json`, `distance: null` (orphan endpoint pubkey not in
+    /// Symptoms downstream: hex-keyed entries in the Brier scores, `distance: null` (orphan endpoint pubkey not in
     /// `network.nodes`), `brier: 0.0` (balance stuck at 0 because `local_channel_balances` can only reach the
     /// alias-keyed entry).
     #[tokio::test]

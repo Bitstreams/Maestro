@@ -114,8 +114,8 @@ mod tests {
         serde_json::from_slice(&std::fs::read(path).unwrap()).expect("valid JSON")
     }
 
-    /// Extract and parse one JSON entry from a `<task>.tar.gzip` archive.
-    fn read_archived_json(archive: &Path, entry: &str) -> serde_json::Value {
+    /// Extract one entry from a `<task>.tar.gzip` archive as raw text.
+    fn read_archived_text(archive: &Path, entry: &str) -> String {
         use std::io::Read;
         let decoder = flate2::read::GzDecoder::new(std::fs::File::open(archive).unwrap());
         for e in tar::Archive::new(decoder).entries().unwrap() {
@@ -123,10 +123,15 @@ mod tests {
             if e.path().unwrap().to_string_lossy() == entry {
                 let mut body = String::new();
                 e.read_to_string(&mut body).unwrap();
-                return serde_json::from_str(&body).expect("valid JSON");
+                return body;
             }
         }
         panic!("entry {entry} not found in {}", archive.display());
+    }
+
+    /// Extract and parse one JSON entry from a `<task>.tar.gzip` archive.
+    fn read_archived_json(archive: &Path, entry: &str) -> serde_json::Value {
+        serde_json::from_str(&read_archived_text(archive, entry)).expect("valid JSON")
     }
 
     async fn snapshot_all(ctx: &ActionContext) -> ActionOutcome {
@@ -166,8 +171,9 @@ mod tests {
         // MockBackend defaults to a CLN state.
         assert!(task_dir.join("state/alice.clnstate").is_file());
         assert!(task_dir.join("state/bob.clnstate").is_file());
-        // No beliefs are computed live — `observers/` is filled only by the post-teardown pass.
-        assert!(!task_dir.join("observers").exists());
+        // No beliefs are computed live — `beliefs/` + `brier_scores.jsonl` are filled only by the post-teardown pass.
+        assert!(!task_dir.join("beliefs").exists());
+        assert!(!task_dir.join("brier_scores.jsonl").exists());
     }
 
     #[tokio::test]
@@ -237,8 +243,8 @@ mod tests {
         assert!(!pointer_seen);
     }
 
-    /// Full path: capture raw state live, then the post-teardown pass expands it into `observers/<o>.json` with
-    /// beliefs + Brier. Alice observes a bob↔carol channel she isn't an endpoint of.
+    /// Full path: capture raw state live, then the post-teardown pass expands it into `beliefs/<o>.json` + a
+    /// `brier_scores.jsonl` line. Alice observes a bob↔carol channel she isn't an endpoint of.
     #[tokio::test]
     async fn capture_then_compute_writes_observer_beliefs() {
         let tc = build_test_ctx(Network::new(), None);
@@ -261,9 +267,15 @@ mod tests {
         let archive = tc.run_dir.path().join("test.tar.gzip");
         assert!(archive.is_file(), "snapshot archived to a tarball");
         assert!(!tc.run_dir.path().join("test").exists(), "directory removed after archiving");
-        let parsed = read_archived_json(&archive, "test/observers/alice.json");
-        assert_eq!(parsed["observer"], "alice");
-        assert!(parsed["beliefs"]["bc_f"].is_array(), "alice has a belief curve for bc_f");
-        assert_eq!(parsed["brier"]["bc_f"]["kind"].as_str(), Some("matched"));
+        let beliefs = read_archived_json(&archive, "test/beliefs/alice.json");
+        assert_eq!(beliefs["observer"], "alice");
+        assert!(beliefs["beliefs"]["bc_f"].is_array(), "alice has a belief curve for bc_f");
+
+        // Brier lives in brier_scores.jsonl — one {observer, brier} object per line.
+        let brier_jsonl = read_archived_text(&archive, "test/brier_scores.jsonl");
+        let alice_brier: serde_json::Value =
+            serde_json::from_str(brier_jsonl.lines().next().expect("one Brier line")).unwrap();
+        assert_eq!(alice_brier["observer"], "alice");
+        assert_eq!(alice_brier["brier"]["bc_f"]["kind"].as_str(), Some("matched"));
     }
 }

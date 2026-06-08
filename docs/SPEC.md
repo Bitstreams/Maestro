@@ -708,7 +708,7 @@ struct Snapshot { target: NodeTarget }
 3. For each observer alias, `backend.snapshot_state(&network, &aliases)` → `RawBeliefState` (the daemon's raw learned model, resolved to topology channel aliases — no per-edge compute). Backends that error are logged and skipped.
 4. Write `<output-dir>/<task>/topology.json` + `<task>/state/<observer>.{lnd,cln}state`, then emit `GraphSnapshot { task, path }` where `path` is the `<task>.tar.gzip` archive the post-teardown pass produces.
 
-Belief curves and Brier scores are **not** computed here. After teardown — daemons gone, their RAM free — the engine expands each alias-keyed `.{lnd,cln}state` into curves via the implementation's `beliefs_from_state` port and Brier-scores it (§13) against the captured ground truth (`topology.json`), streaming one observer at a time into `<task>/observers/<observer>.json`. Because the state is already alias-keyed, this pass reads only the files on disk — no live engine state. Deferring keeps the capture near-instant and bounds engine memory: the dense `observers × edges` curves never co-reside with the running fleet. Once a task's observers are written, the engine packs its `<task>/` directory into a single gzipped `<task>.tar.gzip` and removes the directory — that archive is the snapshot's final on-disk artifact.
+Belief curves and Brier scores are **not** computed here. After teardown — daemons gone, their RAM free — the engine expands each alias-keyed `.{lnd,cln}state` into curves via the implementation's `beliefs_from_state` port and Brier-scores it (§13) against the captured ground truth (`topology.json`), streaming one observer at a time into `<task>/beliefs/<observer>.json` (curves) and one appended line of `<task>/brier_scores.jsonl` (scores). Because the state is already alias-keyed, this pass reads only the files on disk — no live engine state. Deferring keeps the capture near-instant and bounds engine memory: the dense `observers × edges` curves never co-reside with the running fleet, and splitting the small Brier scores into their own streamed file keeps them readable without touching the large per-observer curve files. Once a task's observers are written, the engine packs its `<task>/` directory into a single gzipped `<task>.tar.gzip` and removes the directory — that archive is the snapshot's final on-disk artifact.
 
 That pass depends on nothing but the on-disk files, so it is replayable offline: if a run ends before the pass runs — or dies partway through it — the captured `<task>/` directories are left unarchived, and `maestro reprise <run-dir>` completes them — the same `compute_dir`, fed by a filesystem scan instead of the in-memory worklist (a surviving `<task>/` directory is an unfinished task; a `<task>.tar.gzip` is a finished one). Only state that never reached disk — a crash mid-capture — is unrecoverable.
 
@@ -1009,15 +1009,16 @@ Records are produced by a single writer task fed by an mpsc channel from the wri
 
 ### 12.2 Snapshot directory
 
-For each `Snapshot` action, a gzipped tarball `<output-dir>/<task>.tar.gzip`. The capture is written live into a `<task>/` directory (instant, no compute); the post-teardown pass fills the per-observer belief files, then packs the directory into the archive and removes it (§7.11). Paths below are entries within the archive.
+For each `Snapshot` action, a gzipped tarball `<output-dir>/<task>.tar.gzip`. The capture is written live into a `<task>/` directory (instant, no compute); the post-teardown pass fills the belief and Brier files, then packs the directory into the archive and removes it (§7.11). Paths below are entries within the archive.
 
 | Path | When | Content |
 |---|---|---|
 | `topology.json` | live | `{ task, timestamp, topology: Network }` — ground truth with overlaid authoritative balances |
 | `state/<observer>.{lnd,cln}state` | live | The observer's raw `RawBeliefState` JSON, keyed by topology channel alias — per-edge LND Mission Control history + bimodal params, or per-edge CLN askrene `(floor, ceiling)` bounds (§8.2). The compact generator of the curves. |
-| `observers/<observer>.json` | post-teardown | `{ task, timestamp, observer, beliefs: ChannelBeliefs, brier: { <channel>: { brier, distance, kind } } }` |
+| `beliefs/<observer>.json` | post-teardown | `{ task, timestamp, observer, beliefs: ChannelBeliefs }` — one observer's belief curves (the large half, kept per-observer) |
+| `brier_scores.jsonl` | post-teardown | One `{ observer, brier: { <channel>: { brier, distance, kind } } }` object per line — every observer's Brier scores in one file (the small half); `task`/`timestamp` shared, from `topology.json` |
 
-The `.{lnd,cln}state` files are retained inside the archive and alias-keyed: after unpacking, the analysis layer can re-derive the curves with the same ports (`maestro_lnd::beliefs_from_state` / `maestro_cln::beliefs_from_state`) and join them straight to `topology.json` — no alias map needed. All files in a `<task>/` share its `task` and `timestamp` header.
+The `.{lnd,cln}state` files are retained inside the archive and alias-keyed: after unpacking, the analysis layer can re-derive the curves with the same ports (`maestro_lnd::beliefs_from_state` / `maestro_cln::beliefs_from_state`) and join them straight to `topology.json` — no alias map needed. `beliefs/<observer>.json` and `brier_scores.jsonl` share the `task`/`timestamp` header in `topology.json`.
 
 `events.jsonl` carries a `graph_snapshot { task, path }` record where `path` is the `<task>.tar.gzip` archive (relative to the output directory) so the timeline aligns. Consumption guide in [ANALYSIS.md §3](ANALYSIS.md#3-snapshot-directory).
 

@@ -1,6 +1,6 @@
-//! Snapshot artifact writer. Per task it writes a `<task>/` directory: `topology.json` + `state/<observer>.{lnd,cln}state`
-//! live (instant, no compute), then `observers/<observer>.json` post-teardown, and finally packs it into a single
-//! `<task>.tar.gzip` archive (removing the directory). See SPEC §12.2 and ANALYSIS §3.
+//! Snapshot artifact writer. Captures each task's directory live (instant, no compute), fills the per-observer belief
+//! curves and Brier scores in the post-teardown pass, then packs the directory into a single `<task>.tar.gzip` archive.
+//! On-disk layout: SPEC §12.2 / ANALYSIS §3.
 
 use maestro_backend::{ChannelBeliefs, RawBeliefState};
 use maestro_types::{Implementation, Network};
@@ -50,12 +50,21 @@ struct TopologyFile<'a> {
     topology: &'a Network,
 }
 
+/// `beliefs/<observer>.json` — one observer's full belief curves. The large half of the snapshot, kept per-observer
+/// so consumers load only the observers they need.
 #[derive(Serialize)]
-struct ObserverFile<'a> {
+struct BeliefsFile<'a> {
     task: &'a str,
     timestamp: f64,
     observer: &'a str,
     beliefs: &'a ChannelBeliefs,
+}
+
+/// One line of `brier_scores.jsonl` — the small half, aggregated into a single streamed file so all observers' scores
+/// read back in one extraction. `task`/`timestamp` are shared and recoverable from `topology.json`.
+#[derive(Serialize)]
+struct BrierLine<'a> {
+    observer: &'a str,
     brier: &'a HashMap<String, EdgeBrier>,
 }
 
@@ -113,32 +122,65 @@ impl SnapshotWriter {
         std::mem::take(&mut self.pending.lock().expect("pending lock poisoned"))
     }
 
-    /// Write `<task_dir>/observers/<observer>.json` (beliefs + Brier). Called post-teardown, one observer at a time.
-    pub async fn write_observer(
+    /// Write `<task_dir>/beliefs/<observer>.json` (`{ task, timestamp, observer, beliefs }`) — the per-observer
+    /// belief curves. Called post-teardown, one observer at a time.
+    pub async fn write_beliefs(
         &self,
         task_dir: &Path,
         observer: &str,
         timestamp: f64,
         beliefs: &ChannelBeliefs,
-        brier: &HashMap<String, EdgeBrier>,
     ) -> io::Result<()> {
         let task = task_dir.file_name().and_then(|s| s.to_str()).unwrap_or_default();
-        let body = serde_json::to_vec_pretty(&ObserverFile { task, timestamp, observer, beliefs, brier })
-            .map_err(io::Error::other)?;
-        let observers_dir = task_dir.join("observers");
-        let path = observers_dir.join(format!("{observer}.json"));
+        let body =
+            serde_json::to_vec_pretty(&BeliefsFile { task, timestamp, observer, beliefs }).map_err(io::Error::other)?;
+        let beliefs_dir = task_dir.join("beliefs");
+        let path = beliefs_dir.join(format!("{observer}.json"));
         tokio::task::spawn_blocking(move || -> io::Result<()> {
-            std::fs::create_dir_all(&observers_dir)?;
+            std::fs::create_dir_all(&beliefs_dir)?;
             std::fs::write(path, body)?;
             Ok(())
         })
         .await
-        .map_err(|e| io::Error::other(format!("snapshot observer write join: {e}")))??;
+        .map_err(|e| io::Error::other(format!("snapshot beliefs write join: {e}")))??;
+        Ok(())
+    }
+
+    /// Create or truncate `<task_dir>/brier_scores.jsonl` so an offline `reprise` re-run starts from an empty file
+    /// instead of appending onto a partial one left by a crash. Call once before the per-observer [`Self::append_brier`]
+    /// loop.
+    pub async fn reset_brier(&self, task_dir: &Path) -> io::Result<()> {
+        let path = task_dir.join("brier_scores.jsonl");
+        tokio::task::spawn_blocking(move || std::fs::write(path, b""))
+            .await
+            .map_err(|e| io::Error::other(format!("snapshot brier reset join: {e}")))??;
+        Ok(())
+    }
+
+    /// Append one observer's Brier scores as a single line to `<task_dir>/brier_scores.jsonl` (`{ observer, brier }`,
+    /// compact). One line per observer keeps the small Brier data in a single file read back in one extraction, while
+    /// appending (after [`Self::reset_brier`]) streams it without holding every observer's scores in memory at once.
+    pub async fn append_brier(
+        &self,
+        task_dir: &Path,
+        observer: &str,
+        brier: &HashMap<String, EdgeBrier>,
+    ) -> io::Result<()> {
+        let mut line = serde_json::to_vec(&BrierLine { observer, brier }).map_err(io::Error::other)?;
+        line.push(b'\n');
+        let path = task_dir.join("brier_scores.jsonl");
+        tokio::task::spawn_blocking(move || -> io::Result<()> {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
+            file.write_all(&line)
+        })
+        .await
+        .map_err(|e| io::Error::other(format!("snapshot brier append join: {e}")))??;
         Ok(())
     }
 
     /// Pack `<task_dir>/` into a sibling `<task>.tar.gzip` and remove the directory — the snapshot's final artifact.
-    /// Called once `observers/` is written (post-teardown). See SPEC §12.2.
+    /// Called once `beliefs/` and `brier_scores.jsonl` are written (post-teardown). See SPEC §12.2.
     pub async fn archive_task(&self, task_dir: &Path) -> io::Result<()> {
         let task = task_dir.file_name().and_then(|s| s.to_str()).unwrap_or_default().to_string();
         let archive_path = self.dir.join(format!("{task}.tar.gzip"));
@@ -202,24 +244,66 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn write_observer_writes_per_observer_belief_file() {
+    async fn write_beliefs_writes_per_observer_curve_file() {
         let dir = tempdir().unwrap();
         let writer = SnapshotWriter::new(dir.path(), Instant::now()).unwrap();
         let task_dir = dir.path().join("snap1");
         std::fs::create_dir_all(&task_dir).unwrap();
         let mut beliefs = ChannelBeliefs::new();
         beliefs.insert("ab_f".into(), vec![ProbabilitySample { amount: 1, probability: 1.0 }]);
-        let mut brier = HashMap::new();
-        brier.insert("ab_f".into(), EdgeBrier { brier: 0.25, distance: Some(1), kind: EdgeBrierKind::Matched });
 
-        writer.write_observer(&task_dir, "alice", 1.5, &beliefs, &brier).await.unwrap();
+        writer.write_beliefs(&task_dir, "alice", 1.5, &beliefs).await.unwrap();
 
-        let parsed = read(&task_dir.join("observers/alice.json"));
+        let parsed = read(&task_dir.join("beliefs/alice.json"));
+        assert_eq!(parsed["task"], "snap1");
         assert_eq!(parsed["observer"], "alice");
         assert_eq!(parsed["timestamp"].as_f64(), Some(1.5));
         assert!(parsed["beliefs"]["ab_f"].is_array());
-        assert_eq!(parsed["brier"]["ab_f"]["brier"].as_f64(), Some(0.25));
-        assert_eq!(parsed["brier"]["ab_f"]["kind"].as_str(), Some("matched"));
+        assert!(parsed.get("brier").is_none(), "beliefs file carries no Brier");
+    }
+
+    #[tokio::test]
+    async fn append_brier_writes_one_jsonl_line_per_observer() {
+        let dir = tempdir().unwrap();
+        let writer = SnapshotWriter::new(dir.path(), Instant::now()).unwrap();
+        let task_dir = dir.path().join("snap1");
+        std::fs::create_dir_all(&task_dir).unwrap();
+        let mut brier = HashMap::new();
+        brier.insert("ab_f".into(), EdgeBrier { brier: 0.25, distance: Some(1), kind: EdgeBrierKind::Matched });
+
+        writer.reset_brier(&task_dir).await.unwrap();
+        writer.append_brier(&task_dir, "alice", &brier).await.unwrap();
+        writer.append_brier(&task_dir, "bob", &brier).await.unwrap();
+
+        let body = std::fs::read_to_string(task_dir.join("brier_scores.jsonl")).unwrap();
+        let lines: Vec<&str> = body.lines().collect();
+        assert_eq!(lines.len(), 2, "one line per observer");
+        let alice: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(alice["observer"], "alice");
+        assert!(alice.get("beliefs").is_none(), "Brier line carries no beliefs");
+        assert_eq!(alice["brier"]["ab_f"]["brier"].as_f64(), Some(0.25));
+        assert_eq!(alice["brier"]["ab_f"]["distance"].as_u64(), Some(1));
+        assert_eq!(alice["brier"]["ab_f"]["kind"].as_str(), Some("matched"));
+        assert_eq!(serde_json::from_str::<serde_json::Value>(lines[1]).unwrap()["observer"], "bob");
+    }
+
+    #[tokio::test]
+    async fn reset_brier_truncates_a_partial_file() {
+        // A reprise re-run must not append onto the partial Brier file a crash left behind.
+        let dir = tempdir().unwrap();
+        let writer = SnapshotWriter::new(dir.path(), Instant::now()).unwrap();
+        let task_dir = dir.path().join("snap1");
+        std::fs::create_dir_all(&task_dir).unwrap();
+        let brier = HashMap::new();
+
+        writer.append_brier(&task_dir, "stale", &brier).await.unwrap();
+        writer.reset_brier(&task_dir).await.unwrap();
+        writer.append_brier(&task_dir, "alice", &brier).await.unwrap();
+
+        let body = std::fs::read_to_string(task_dir.join("brier_scores.jsonl")).unwrap();
+        let lines: Vec<&str> = body.lines().collect();
+        assert_eq!(lines.len(), 1, "reset dropped the stale line");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(lines[0]).unwrap()["observer"], "alice");
     }
 
     #[tokio::test]
@@ -238,9 +322,10 @@ mod tests {
         let writer = SnapshotWriter::new(dir.path(), Instant::now()).unwrap();
         let task_dir = dir.path().join("snap1");
         std::fs::create_dir_all(task_dir.join("state")).unwrap();
-        std::fs::create_dir_all(task_dir.join("observers")).unwrap();
+        std::fs::create_dir_all(task_dir.join("beliefs")).unwrap();
         std::fs::write(task_dir.join("topology.json"), b"{}").unwrap();
-        std::fs::write(task_dir.join("observers/alice.json"), br#"{"observer":"alice"}"#).unwrap();
+        std::fs::write(task_dir.join("beliefs/alice.json"), br#"{"observer":"alice"}"#).unwrap();
+        std::fs::write(task_dir.join("brier_scores.jsonl"), b"{\"observer\":\"alice\",\"brier\":{}}\n").unwrap();
 
         writer.archive_task(&task_dir).await.unwrap();
 
@@ -256,6 +341,7 @@ mod tests {
             .map(|e| e.unwrap().path().unwrap().to_string_lossy().into_owned())
             .collect();
         assert!(entries.iter().any(|p| p == "snap1/topology.json"), "got {entries:?}");
-        assert!(entries.iter().any(|p| p == "snap1/observers/alice.json"), "got {entries:?}");
+        assert!(entries.iter().any(|p| p == "snap1/beliefs/alice.json"), "got {entries:?}");
+        assert!(entries.iter().any(|p| p == "snap1/brier_scores.jsonl"), "got {entries:?}");
     }
 }
