@@ -175,7 +175,9 @@ impl NodeFactory for LndFactory {
             image: self.host_config.lnd_image.clone(),
             name: format!("{CONTAINER_NAME_PREFIX}lnd-{alias}"),
             command,
-            environment: vec![],
+            // lnd defaults GOMAXPROCS to the host core count; at scale the per-node thread pools (cores × nodes)
+            // thrash the scheduler until daemons crash. Pin it low — a regtest node needs next to no parallelism.
+            environment: vec![("GOMAXPROCS".into(), "2".into())],
             mounts: vec![],
             ports: vec![
                 PortMapping { container_port: rest_port, host_port: rest_port, protocol: PortProtocol::Tcp },
