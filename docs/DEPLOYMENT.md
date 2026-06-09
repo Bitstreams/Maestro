@@ -12,8 +12,8 @@ toolchain, only the prebuilt binary plus Docker.
   CLN) as a container on the **host network**, so it needs a Linux host with a reachable Docker socket.
 - **GitHub CLI (`gh`)**, authenticated, to fetch release binaries from this private repo.
 - **Headroom for your topology.** Each node is its own LND/CLN container plus one shared bitcoind, so size CPU,
-  RAM, and disk for the largest topology you intend to run, and apply the kernel tuning below (file-descriptor
-  limit + reserved daemon ports).
+  RAM, and disk for the largest topology you intend to run — RAM especially, since the Docker data root rides in a
+  `tmpfs` (below) — and apply the host tuning below (data-root `tmpfs`, file-descriptor limit, reserved daemon ports).
 
 ## One-time machine setup
 
@@ -31,7 +31,29 @@ For a newer Docker than Ubuntu ships, use Docker's official apt repo: <https://d
 The `docker` group grants root-equivalent access (a member can gain root on the box via a container) — the accepted
 trade-off for running `maestro` without sudo.
 
-### 2. File-descriptor limit
+### 2. Back Docker's data root with tmpfs
+
+Every node is a container with its own writable layer and anonymous volume under Docker's data root (`/var/lib/docker`).
+A large topology creates them all at once, then the daemons sync blocks and write their channel databases concurrently —
+that many daemons `fsync`-ing one disk saturates its IOPS and stalls bring-up, surfacing as readiness-probe and RPC
+timeouts. Back the data root with a RAM-backed `tmpfs` so that I/O never reaches the disk:
+
+```bash
+sudo systemctl stop docker docker.socket
+echo 'tmpfs /var/lib/docker tmpfs rw,size=48G 0 0' | sudo tee -a /etc/fstab
+sudo mount /var/lib/docker
+sudo systemctl start docker
+findmnt /var/lib/docker      # FSTYPE should read tmpfs
+docker run --rm hello-world  # dockerd healthy on the new root
+```
+
+Regtest state is disposable and each run is self-contained, so the volatility is harmless — but mind two things. The
+`tmpfs` must be mounted **before** `dockerd` starts; the `/etc/fstab` entry handles that on every boot. And it lives in
+RAM: size it (the `size=` above) to hold the image layers (a few GB) plus every node's daemon state, and keep it within
+physical RAM — a `tmpfs` that spills to swap defeats the point, and one that fills gives daemons `ENOSPC` and fails
+bring-up. The images vanish with it on reboot, so the next run re-pulls them.
+
+### 3. File-descriptor limit
 
 Maestro raises its own soft limit to the hard cap at startup, so give the box a high hard limit — large runs open
 thousands of sockets and otherwise hit `EMFILE`:
@@ -44,7 +66,7 @@ EOF
 # log out and back in, then check: ulimit -Hn
 ```
 
-### 3. Reserve the daemon ports
+### 4. Reserve the daemon ports
 
 Maestro's daemons (bitcoind, LND, CLN) listen on fixed ports per node. Reserve those ranges so the kernel won't hand
 them out as ephemeral ports and collide with a daemon's bind — without this, daemons crash on startup:
@@ -55,7 +77,7 @@ echo 'net.ipv4.ip_local_reserved_ports = 3010-3900,10009-10920,18080-18980,19735
 sudo sysctl --system   # apply now
 ```
 
-### 4. GitHub CLI (to fetch releases)
+### 5. GitHub CLI (to fetch releases)
 
 Install `gh` ([instructions](https://github.com/cli/cli/blob/trunk/docs/install_linux.md)) and authenticate to this
 private repo:
