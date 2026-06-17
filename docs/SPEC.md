@@ -66,7 +66,7 @@ The version identifies the exact build, so any run traces back to its source rev
 
 ## 3. Architecture
 
-Nine crates, acyclic.
+Ten crates, acyclic.
 
 | Crate | Depends on |
 |---|---|
@@ -79,8 +79,9 @@ Nine crates, acyclic.
 | `maestro-cln` | `maestro-types`, `maestro-backend`, `maestro-container` |
 | `maestro-lnd` | `maestro-types`, `maestro-backend`, `maestro-container` |
 | `maestro-engine` | all above |
+| `maestro` (CLI binary) | `maestro-engine`, `maestro-backend`, `maestro-container`, `maestro-experiment`, `maestro-graph`, `maestro-types` |
 
-The `maestro` binary is hosted in `maestro-engine`; no separate CLI crate.
+The `maestro` binary lives in its own `maestro` crate — a thin CLI wrapper (subcommands `conduct` and `reprise`) over the `maestro-engine` library.
 
 Rust edition 2024, MSRV 1.95. Workspace dependencies are pinned to exact versions for backend reproducibility.
 

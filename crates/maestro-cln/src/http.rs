@@ -22,7 +22,6 @@ pub enum HttpError {
     Timeout,
 }
 
-/// `Arc`-wrapped reqwest client; shared connection pool across clones.
 #[derive(Clone)]
 pub struct HttpClient {
     inner: Arc<Inner>,

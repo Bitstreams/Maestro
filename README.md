@@ -16,13 +16,14 @@ Built for payment-channel-network research at small-to-mid scale (~1000 nodes, ~
 | `maestro-lnd`       | `NodeBackend` for LND, over REST/TLS + macaroon. |
 | `maestro-graph`     | GraphML → `Network` loader. Each Lightning channel is encoded as a pair of directed edges; both must be present, agree on capacity, and have balances summing to it. |
 | `maestro-experiment`| YAML schema + parser + validation. Entry: `Experiment::from_file`. |
-| `maestro-engine`    | Orchestration: state task, scheduler, action dispatch, alias map, container lifecycle, event log. Ships the `maestro` CLI binary. |
+| `maestro-engine`    | Orchestration: state task, scheduler, action dispatch, alias map, container lifecycle, event log. The orchestration library the `maestro` binary drives. |
+| `maestro`           | The `maestro` CLI binary — a thin `clap` wrapper exposing the `conduct` and `reprise` subcommands over `maestro-engine`. |
 
 Backends fan events into one broadcast channel. The state task applies them to a merged `Network`; the writer drains the same stream into `events.jsonl`.
 
 ## Quick start
 
-**Prerequisits:** Rust (recent stable), Docker. The CLI pulls these images on demand:
+**Prerequisites:** Rust (recent stable), Docker. The CLI pulls these images on demand:
 
 ```
 bitcoin/bitcoin:27.0

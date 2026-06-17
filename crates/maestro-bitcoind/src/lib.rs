@@ -176,7 +176,6 @@ impl SettlementBackend for Bitcoind {
         let last_height = self.last_height.clone();
 
         // Poll the tip every `interval`; emit `BlockMined` per new block.
-        // Poll the tip every `interval`; emit `BlockMined` per new block.
         let stream = stream::unfold((rpc, interval, last_height), move |(rpc, interval, last_height)| async move {
             tokio::time::sleep(interval).await;
             let height_res: Result<serde_json::Value, _> = rpc.call("getblockcount", serde_json::json!([])).await;

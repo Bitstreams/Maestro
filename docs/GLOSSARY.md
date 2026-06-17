@@ -86,9 +86,9 @@ Definitions for vocabulary used in the SPEC and the other docs. Grouped by famil
 
 **sweep grid.** The 100-amount linear sweep across `(0, capacity)` over which belief snapshots are evaluated: `a_k = (k+1) · capacity / 101`. SPEC §13.1.
 
-**kind** (Brier). One of `matched`, `phantom`, `unknown` — the four-cell partition of (observer-has-curve × edge-in-ground-truth). SPEC §13.2.
+**kind** (Brier). One of `matched`, `phantom`, `unknown` — three of the four cells in the (observer-has-curve × edge-in-ground-truth) grid; the fourth (no curve, edge not in ground truth) is unscored. SPEC §13.2.
 
-**settle deadline.** The 30-second per-node wallet-balance poll timeout during bring-up funding. Non-fatal on timeout. SPEC §10.3.
+**settle deadline.** The 180-second wallet-balance poll timeout during bring-up funding; all source wallets are polled concurrently under one shared deadline. Non-fatal on timeout. SPEC §10.3.
 
 **attempt_identifier.** Identifier on payment-lifecycle events. Format: `run.tasks.<task_name>.<index>`. Stable within a run, not across runs. See [`ANALYSIS.md`](ANALYSIS.md) §4.
 

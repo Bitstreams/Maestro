@@ -28,7 +28,6 @@ pub enum HttpError {
     Tls(String),
 }
 
-/// `Arc`-wrapped REST client. Cheap to clone.
 #[derive(Clone)]
 pub struct HttpClient {
     inner: Arc<Inner>,
