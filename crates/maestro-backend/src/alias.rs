@@ -103,15 +103,19 @@ impl AliasMap {
     }
 
     /// "Which aliases does an event keyed by this channel_identifier refer to?" Returns up to two (the directional
-    /// pair); empty if the channel_identifier was never registered.
+    /// pair), sorted — the engine fans events out in this order, so it must be stable across runs; empty if the
+    /// channel_identifier was never registered.
     pub fn aliases_of(&self, channel_identifier: &str) -> Vec<String> {
-        self.inner
+        let mut aliases: Vec<String> = self
+            .inner
             .read()
             .expect("alias map poisoned")
             .channel_inbound
             .get(channel_identifier)
             .map(|s| s.iter().cloned().collect())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        aliases.sort();
+        aliases
     }
 }
 

@@ -181,7 +181,12 @@ fn pick_observer_direction(bound: &[String], network: &Network, observer: &str) 
         .iter()
         .find(|alias| network.channels.get(*alias).map(|c| c.source == observer).unwrap_or(false))
         .cloned()
-        .unwrap_or_else(|| bound[0].clone())
+        .unwrap_or_else(|| {
+            // Usually a per-direction event racing its synthetic `ChannelOpened` into `Network`. `bound` is
+            // sorted, so the fallback is deterministic — but the direction is a guess; make it visible.
+            warn!(observer, aliases = ?bound, "no bound alias has source == observer; using the first");
+            bound[0].clone()
+        })
 }
 
 #[cfg(test)]
