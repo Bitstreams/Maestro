@@ -78,7 +78,7 @@ bollard       = "=0.17.1"
 reqwest       = { version = "=0.12.8", default-features = false, features = ["json", "native-tls", "stream"] }
 
 # websockets (used by maestro-cln for clnrest socket.io transport)
-tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect"] }
+tokio-tungstenite = { version = "=0.24.0", default-features = false, features = ["connect"] }
 
 # workspace internal
 maestro-types      = { path = "crates/maestro-types" }
