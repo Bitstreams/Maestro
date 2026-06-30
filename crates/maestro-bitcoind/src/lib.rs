@@ -189,11 +189,14 @@ impl SettlementBackend for Bitcoind {
             if cur > prev {
                 for h in (prev + 1)..=cur {
                     let hash_res: Result<serde_json::Value, _> = rpc.call("getblockhash", serde_json::json!([h])).await;
-                    if let Some(hash) = hash_res.ok().and_then(|v| v.as_str().map(String::from)) {
-                        events.push(NetworkEvent::BlockMined { observer: "settlement".into(), hash, height: h });
-                    }
+                    let Some(hash) = hash_res.ok().and_then(|v| v.as_str().map(String::from)) else {
+                        // Advance only past emitted blocks: skipping a failed `getblockhash` would drop that
+                        // height's `BlockMined` forever; leaving `state` at the last success retries it next poll.
+                        break;
+                    };
+                    events.push(NetworkEvent::BlockMined { observer: "settlement".into(), hash, height: h });
+                    *state = h;
                 }
-                *state = cur;
             }
             drop(state);
             Some((events, (rpc, interval, last_height.clone())))
