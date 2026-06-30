@@ -354,7 +354,10 @@ async fn wait_for_dependency(notify: &Notify, flag: &AtomicBool, master: Option<
     }
     let notified = notify.notified();
     tokio::pin!(notified);
-    // Re-check post-registration to avoid lost wakeup.
+    // Register with the `Notify` before re-checking: pinning alone doesn't register (only `enable` or a first
+    // poll does), and `notify_waiters` stores no permit — an unregistered waiter would miss a stop landing
+    // between the re-check and the first poll, and sleep forever.
+    notified.as_mut().enable();
     if flag.load(Ordering::SeqCst) {
         return;
     }
