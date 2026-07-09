@@ -48,7 +48,7 @@ Catalog of what each `kind` means in research terms, not how it's produced. Prod
 | `peer_connected` / `peer_disconnected` | TCP-level peer events. Useful as a proxy for outage windows after `stop_node mode: crash`. |
 | `balance_delta` | Signed change to outbound liquidity at `observer`'s side of `channel`. Carries `event_identifier` (CLN-side dedup key); use it to dedupe if you replay. |
 | `balance_set` | Absolute outbound liquidity. Emitted on subscription startup and on reconciliation (SPEC §11.4). If you need an absolute balance trajectory, this is your anchor. |
-| `policy_changed` | Reserved but not currently emitted (SPEC §15, open item 1). Treat as absent. |
+| `policy_changed` | Reserved but not currently emitted. Treat as absent. |
 | `payment_attempted` → (`payment_settled` \| `payment_failed`) | One pair per attempt. Join on `attempt_identifier` (format: `run.tasks.<task>.<index>`). |
 | `invoice_created` | Precedes the attempt. Indicates the destination minted an invoice for that attempt. |
 | `payment_failed.reason` | Free-text, backend-specific string. Not a closed enum. Categorize by substring match. |
@@ -132,7 +132,7 @@ If no `balance_set` exists for a channel in the events stream, the events file a
 - Read absolute balance from the nearest `topology.json` snapshot (its `channels[id].balance`).
 - Force a reconciliation by inserting a `wait` + a subsequent task that triggers backend activity — reconciliations are not on-demand from the user side.
 
-In runs where backends don't emit an initial `balance_set` at subscription (SPEC §8.2 contract, occasionally not honored in practice — see SPEC §15), expect to rely on the topology snapshot for an anchor.
+In runs where backends don't emit an initial `balance_set` at subscription (SPEC §8.2 contract, occasionally not honored in practice), expect to rely on the topology snapshot for an anchor.
 
 ### 2.4 Aligning events with snapshots
 
@@ -299,11 +299,11 @@ It is safe to re-run. A `<task>/` directory is removed only after its archive is
 
 **Block deduplication.** `block_mined` appears once per observer. To count blocks, dedupe by `hash`. To measure propagation lag, keep all and group by `hash`.
 
-**Payment fees.** `payment_settled` carries `amount` (the requested amount), not amount + fees. If you need fees, the only source today is the `tracing` log at `info` level. SPEC §15 will eventually surface fees as an event field; until then, do not compute fee statistics from `events.jsonl`.
+**Payment fees.** `payment_settled` carries `amount` (the requested amount), not amount + fees. If you need fees, the only source today is the `tracing` log at `info` level. Surfacing fees as an event field is an open issue; until then, do not compute fee statistics from `events.jsonl`.
 
 **Cancellation outcome.** A `task_stopped` with `outcome: cancelled, reason: master` means the run hit `--max-duration`. Cancelled streaming actions have published partial output; don't drop their events.
 
-**Balance set absent.** Some runs contain zero `balance_set` events because reconciliation never fired (no broadcast lag observed) and the subscription-startup `BalanceSet` was lost or never emitted (SPEC §15). If you need an absolute anchor and none exists, fall back to the nearest snapshot's `topology.json`.
+**Balance set absent.** Some runs contain zero `balance_set` events because reconciliation never fired (no broadcast lag observed) and the subscription-startup `BalanceSet` was lost or never emitted. If you need an absolute anchor and none exists, fall back to the nearest snapshot's `topology.json`.
 
 **Snapshot mix instability.** Brier kind distribution depends on the topology and on each observer's gossip view at capture time. If you take snapshots before and after a topology mutation, the kind mix shifts. Always report `(matched_count, phantom_count, unknown_count)` alongside any aggregate Brier number.
 

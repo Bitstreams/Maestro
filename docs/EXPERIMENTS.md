@@ -288,7 +288,7 @@ run:
           enabled: false
 ```
 
-Per SPEC §15, item 3: the CLN backend rejects `Some` for `cltv_expiry_delta` and `enabled`; LND drops `enabled` silently. If your topology has CLN nodes and your policy touches those fields, expect per-channel failures in `maestro.log`; the action returns `Completed` regardless.
+The CLN backend rejects `Some` for `cltv_expiry_delta` and `enabled`; LND drops `enabled` silently. If your topology has CLN nodes and your policy touches those fields, expect per-channel failures in `maestro.log`; the action returns `Completed` regardless.
 
 ---
 

@@ -2,7 +2,7 @@
 
 Design contract for Maestro. Audience: contributors and maintainers. User-facing documentation lives in [`../README.md`](../README.md).
 
-This document is descriptive of current code and normative of intent. Where they disagree, the disagreement is a defect — fix the code or revise the spec, not both at once. §15 lists known disagreements.
+This document is descriptive of current code and normative of intent. Where they disagree, the disagreement is a defect — fix the code or revise the spec, not both at once. Known disagreements are tracked as GitHub issues.
 
 ---
 
@@ -1092,19 +1092,3 @@ The following are deliberately excluded.
 **Engine.** Caching of derived `Network` attributes (`ArcSwap`, `DerivedAttributes`, TTL caches). Routes returned from `pay_invoice`. Injectable clocks. ZMQ block notifications. Templates in output paths. Multiple output files per run. A separate CLI crate.
 
 **Identifiers.** Typed newtypes for daemon identifiers above the backend layer. A typed `Duration` or `Rate` newtype.
-
----
-
-## 15. Open items
-
-Disagreements between this spec and the current code. Each should be resolved by either changing the code or revising the spec.
-
-| # | Spec says | Code does |
-|---|---|---|
-| 1 | `PolicyChanged` is in the event enum and may be emitted by backends. | No backend subscribes to gossip `channel_update`; no backend emits `PolicyChanged`. Engine does not synthesize it on `SetChannelPolicy` either. |
-| 2 | `update_policy` accepts six options per the trait contract. | CLN backend returns `BackendError::Remote` on `Some` for `cltv_expiry_delta` or `enabled`. LND backend silently drops `enabled`. |
-| 3 | Reconciliation restores absolute truth across all live state. | Reconciliation re-emits `BalanceSet` only. In-flight HTLC tracker state on LND is best-effort and not reconciled. |
-| 4 | `ChannelBeliefs` is keyed by user alias. | True at the public boundary; intermediate stages in some backends key by daemon identifier before translation. Spec leaves this implementation-defined. |
-
-(Resolved: `NodeWentOffline`/`NodeCameOnline` are now emitted as the model intends — `RemoveNode` and `StopNode` emit `NodeWentOffline`, `StartNode` emits `NodeCameOnline`; see §7.5–7.7.)
-| 6 | `BalanceDelta` payload is `{observer, channel, delta}`. | CLN-emitted `balance_delta` events also carry an `event_identifier` (backend-side dedup key, format `cln-cm-<channel>-untagged-<timestamp>`). Either the field becomes part of the contract or it's stripped at the writer-pump boundary. |
