@@ -2,7 +2,7 @@
 
 Lightning Network experiment orchestrator. Spins up containerized CLN and LND nodes against a regtest bitcoind, drives them through a YAML-defined sequence of actions, and writes a structured event log for offline analysis.
 
-Built for payment-channel-network research at small-to-mid scale (~1000 nodes, ~3500 channels) — so you stop writing a one-off shell script per experiment.
+Built for payment-channel-network research at small-to-mid scale. Verified with a 1700-node 6000-channel topology. 
 
 ## Architecture
 
