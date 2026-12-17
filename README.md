@@ -219,3 +219,7 @@ cargo run --bin maestro -- conduct crates/maestro/tests/fixtures/learned_liquidi
 ```
 
 Code style: prefer terse, voice-bearing comments over verbose tutorials. Field names describe the value; units live in docstrings or the crate-level "money is msat" convention (the field `htlc_minimum` is msat, not `htlc_minimum_msat`).
+
+## License
+
+MIT. See [LICENSE](LICENSE).
