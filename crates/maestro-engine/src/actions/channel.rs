@@ -6,14 +6,14 @@
 //! events for *both* directions so the engine's in-memory `Network` carries both halves. `CloseChannel` takes one
 //! alias, closes via the owner's backend once, then emits `ChannelClosed` for both halves.
 //!
-//! `SetChannelPolicy` is per-direction — `resolve_channels` returns directional matches; one backend call per match.
-//! Per-channel errors log but don't fail the action.
+//! `SetChannelPolicy` is per-direction — `resolve_channels` returns directional matches; one backend call per match,
+//! one `PolicyChanged` per success. Per-channel errors log but don't fail the action.
 
 use crate::actions::{ActionContext, check_cancelled};
 use crate::scheduler::ActionOutcome;
 use crate::targets::resolve_channels;
 use maestro_experiment::{CloseChannel, OpenChannel, SetChannelPolicy};
-use maestro_types::NetworkEvent;
+use maestro_types::{ChannelPolicy, NetworkEvent};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
 
@@ -163,11 +163,11 @@ pub async fn handle_set_policy(
 
     let net = ctx.state.network_read().await;
     let channels = resolve_channels(&action.target, &net);
-    let owners: Vec<(String, String)> = channels
+    let owners: Vec<(String, String, ChannelPolicy)> = channels
         .iter()
         .filter_map(|identifier| {
-            let owner = net.channels.get(identifier).map(|c| c.source.clone())?;
-            Some((identifier.clone(), owner))
+            let channel = net.channels.get(identifier)?;
+            Some((identifier.clone(), channel.source.clone(), action.overlay(&channel.policy)))
         })
         .collect();
     drop(net);
@@ -177,7 +177,7 @@ pub async fn handle_set_policy(
         return ActionOutcome::Completed;
     }
 
-    for (channel_alias, owner_alias) in owners {
+    for (channel_alias, owner_alias, policy) in owners {
         if cancel.is_cancelled() {
             return ActionOutcome::Cancelled;
         }
@@ -198,8 +198,15 @@ pub async fn handle_set_policy(
             action.cltv_expiry_delta,
             action.enabled,
         );
-        if let Err(e) = push.await {
-            warn!(error = %e, channel = %channel_alias, "SetChannelPolicy: backend rejected");
+        match push.await {
+            Ok(()) => {
+                let _ = ctx.events_sender.send(NetworkEvent::PolicyChanged {
+                    observer: owner_alias,
+                    channel: channel_alias,
+                    policy,
+                });
+            }
+            Err(e) => warn!(error = %e, channel = %channel_alias, "SetChannelPolicy: backend rejected"),
         }
     }
 
@@ -910,5 +917,54 @@ mod tests {
         let bob_calls = bob.calls();
         assert_eq!(bob_calls.update_policy.len(), 1);
         assert_eq!(bob_calls.update_policy[0].channel, "d-bc");
+    }
+
+    #[tokio::test]
+    async fn set_policy_success_emits_policy_changed_and_updates_state() {
+        let tc = build_test_ctx(Network::new(), None);
+        let _alice = add_test_node(&tc.ctx, "alice", "pk-alice").await;
+        let _bob = add_test_node(&tc.ctx, "bob", "pk-bob").await;
+        add_test_channel(&tc.ctx, "ab", "alice", "bob", 1_000_000, "d-ab").await;
+        let before = tc.ctx.state.network_read().await.channels["ab"].policy.clone();
+
+        let mut sub = tc.ctx.state.subscribe();
+        handle_set_policy(
+            tc.ctx.clone(),
+            SetChannelPolicy { fee_base: Some(2_000), ..empty_set_policy(ChannelTarget::Identifier("ab".into())) },
+            CancellationToken::new(),
+        )
+        .await;
+
+        // Keyed by the directional alias, observed by its owner; only the set field moves.
+        let policy = ChannelPolicy { fee_base: 2_000, ..before };
+        assert_eq!(
+            sub.try_recv().expect("one PolicyChanged"),
+            NetworkEvent::PolicyChanged { observer: "alice".into(), channel: "ab".into(), policy: policy.clone() }
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(tc.ctx.state.network_read().await.channels["ab"].policy, policy);
+    }
+
+    #[tokio::test]
+    async fn set_policy_backend_error_emits_nothing_and_leaves_state() {
+        let tc = build_test_ctx(Network::new(), None);
+        let alice = add_test_node(&tc.ctx, "alice", "pk-alice").await;
+        let _bob = add_test_node(&tc.ctx, "bob", "pk-bob").await;
+        add_test_channel(&tc.ctx, "ab", "alice", "bob", 1_000_000, "d-ab").await;
+        let before = tc.ctx.state.network_read().await.channels["ab"].policy.clone();
+        alice.force_next_error();
+
+        let mut sub = tc.ctx.state.subscribe();
+        handle_set_policy(
+            tc.ctx.clone(),
+            SetChannelPolicy { fee_base: Some(2_000), ..empty_set_policy(ChannelTarget::Identifier("ab".into())) },
+            CancellationToken::new(),
+        )
+        .await;
+
+        assert_eq!(alice.calls().update_policy.len(), 1, "the push was attempted");
+        assert!(sub.try_recv().is_err(), "a rejected push must not emit PolicyChanged");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(tc.ctx.state.network_read().await.channels["ab"].policy, before);
     }
 }

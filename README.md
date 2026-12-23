@@ -164,7 +164,7 @@ Edge attributes (loader keys): `capacity`, `balance`, `fee_base`, `fee_per_milli
 | `balance_delta`                             | CLN settlement events |
 | `balance_set`                               | LND `local_balance` diffs + reconciliations |
 | `peer_connected` / `peer_disconnected`      | LND peer events |
-| `policy_changed`                            | not currently emitted; reserved |
+| `policy_changed`                            | `SetChannelPolicy` action handler — one per channel the backend accepted |
 | `block_mined`                               | bitcoind chain notifications |
 | `graph_snapshot`                            | `Snapshot` action — pointer (`task`, `path`) to the per-task `<task>.tar.gzip` archive next to `events.jsonl` |
 | `payment_attempted` / `payment_settled` / `payment_failed` / `invoice_created` | `Payment` action handler |

@@ -1,7 +1,7 @@
 use crate::distribution::Distribution;
 use crate::target::{ChannelTarget, NodeTarget};
 use crate::time::deserialize_duration;
-use maestro_types::{Close, Implementation, StopMode, deserialize_shape};
+use maestro_types::{ChannelPolicy, Close, Implementation, StopMode, deserialize_shape};
 use serde::de::Error as DeError;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::time::Duration;
@@ -120,6 +120,19 @@ impl SetChannelPolicy {
             || self.htlc_maximum.is_some()
             || self.cltv_expiry_delta.is_some()
             || self.enabled.is_some()
+    }
+
+    /// `current` with every `Some` field overlaid.
+    pub fn overlay(&self, current: &ChannelPolicy) -> ChannelPolicy {
+        ChannelPolicy {
+            fee_base: self.fee_base.unwrap_or(current.fee_base),
+            fee_per_million: self.fee_per_million.unwrap_or(current.fee_per_million),
+            htlc_minimum: self.htlc_minimum.unwrap_or(current.htlc_minimum),
+            htlc_maximum: self.htlc_maximum.unwrap_or(current.htlc_maximum),
+            cltv_expiry_delta: self.cltv_expiry_delta.unwrap_or(current.cltv_expiry_delta),
+            enabled: self.enabled.unwrap_or(current.enabled),
+            ..current.clone()
+        }
     }
 }
 

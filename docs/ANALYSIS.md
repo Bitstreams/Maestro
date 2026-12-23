@@ -48,7 +48,7 @@ Catalog of what each `kind` means in research terms, not how it's produced. Prod
 | `peer_connected` / `peer_disconnected` | TCP-level peer events. Useful as a proxy for outage windows after `stop_node mode: crash`. |
 | `balance_delta` | Signed change to outbound liquidity at `observer`'s side of `channel`. Carries `event_identifier` (CLN-side dedup key); use it to dedupe if you replay. |
 | `balance_set` | Absolute outbound liquidity. Emitted on subscription startup and on reconciliation (SPEC §11.4). If you need an absolute balance trajectory, this is your anchor. |
-| `policy_changed` | Reserved but not currently emitted. Treat as absent. |
+| `policy_changed` | A `set_channel_policy` update the backend accepted for `observer`'s side of `channel`. `policy` is the full resulting policy as requested, not a gossip observation: on LND, `enabled` echoes the request although LND ignores it. Bring-up's initial push emits none; the graphml is the baseline. |
 | `payment_attempted` → (`payment_settled` \| `payment_failed`) | One pair per attempt. Join on `attempt_identifier` (format: `run.tasks.<task>.<index>`). |
 | `invoice_created` | Precedes the attempt. Indicates the destination minted an invoice for that attempt. |
 | `payment_failed.reason` | Free-text, backend-specific string. Not a closed enum. Categorize by substring match. |

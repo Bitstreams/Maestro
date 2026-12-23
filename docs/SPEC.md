@@ -226,7 +226,7 @@ Contract:
 - Producers:
   - Engine: `Experiment*`, `BringUpComplete`, `Task*`, `GraphSnapshot`, `NodeWentOffline` on `RemoveNode`.
   - Backends: every channel/peer/balance/block event.
-  - Action handlers: payment lifecycle events.
+  - Action handlers: payment lifecycle events; `PolicyChanged` on `SetChannelPolicy` (§7.10).
 
 One enum, one stream. No parallel `NodeEvent` or `Observation` type.
 
@@ -693,8 +693,11 @@ struct SetChannelPolicy {
 For each resolved channel:
 
 - `source.update_policy(daemon_id, fee_base, fee_per_million, htlc_minimum, htlc_maximum, cltv_expiry_delta, enabled)`.
+- On `Ok`, emit `PolicyChanged { observer: source, channel, policy }`: the channel's policy at target resolution with the action's `Some` fields overlaid. This is the only path by which `Network` learns of a runtime policy change.
 
-Per-channel failures are logged. Schema rejects requests where every field is `None`.
+Per-channel failures are logged and emit nothing. Schema rejects requests where every field is `None`.
+
+The event reports the request the backend accepted, not a gossip observation: a backend that accepts and ignores a field (§8.2) leaves that field wrong in the event and in `Network`. It carries the full policy, so overlapping `SetChannelPolicy` tasks on one channel are last-writer-wins in `Network`. Bring-up's initial push (§10.3 step 10) emits none — `Network` is seeded from the topology and already holds those values.
 
 ### 7.11 Snapshot
 
@@ -956,7 +959,7 @@ All events flow through a single `tokio::sync::broadcast::Sender<NetworkEvent>`.
 Producers:
 
 - Each `NodeBackend::subscribe_events` and `SettlementBackend::subscribe_events` stream, forwarded by a per-backend task.
-- Action handlers (payment lifecycle, `ChannelOpened`/`ChannelClosed` synthesis, `NodeWentOffline` from `RemoveNode`).
+- Action handlers (payment lifecycle, `ChannelOpened`/`ChannelClosed` synthesis, `PolicyChanged` from `SetChannelPolicy`, `NodeWentOffline` from `RemoveNode`).
 - The engine itself (`Experiment*`, `BringUpComplete`, `Task*`).
 
 Consumers:
