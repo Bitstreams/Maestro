@@ -697,7 +697,7 @@ For each resolved channel:
 
 Per-channel failures are logged and emit nothing. Schema rejects requests where every field is `None`.
 
-The event reports the request the backend accepted, not a gossip observation: a backend that accepts and ignores a field (§8.2) leaves that field wrong in the event and in `Network`. It carries the full policy, so overlapping `SetChannelPolicy` tasks on one channel are last-writer-wins in `Network`. Bring-up's initial push (§10.3 step 10) emits none — `Network` is seeded from the topology and already holds those values.
+The event reports the request the backend accepted, not a gossip observation. It carries the full policy, so overlapping `SetChannelPolicy` tasks on one channel are last-writer-wins in `Network`. Bring-up's initial push (§10.3 step 10) emits none — `Network` is seeded from the topology and already holds those values.
 
 ### 7.11 Snapshot
 
@@ -786,7 +786,7 @@ trait NodeBackend: Send + Sync {
 Contract:
 
 - `pay_invoice` returns fees paid, in msat. Per-route attribution is not surfaced.
-- `update_policy`: `None` leaves a field untouched; `Some(_)` writes it. Daemons that cannot express a per-channel field for some option may surface `BackendError::Remote` or warn and ignore.
+- `update_policy`: `None` leaves a field untouched; `Some(_)` writes it. `Ok` means every `Some` field was written; a field the daemon cannot write per channel is `BackendError::Remote`, and nothing is written.
 - `subscribe_events` may emit `BalanceDelta` (incremental) or `BalanceSet` (absolute). At least one `BalanceSet` per channel is emitted on subscription startup so that consumers can establish ground truth without prior delta history.
 - `reconcile` re-emits `BalanceSet` for every channel known to the backend. Called by the engine to recover from broadcast-channel lag (§11.4).
 - `local_channel_balances` returns daemon-keyed pairs; the engine translates through `AliasMap`.

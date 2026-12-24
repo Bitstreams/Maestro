@@ -1,7 +1,7 @@
 //! LND node backend over REST/TLS (not gRPC — avoids `tonic`/`prost` codegen).
 //!
 //! Spec divergences:
-//! - `update_policy`: `enabled` is silently ignored (channel status lives on the separate
+//! - `update_policy`: `enabled` is rejected (channel status lives on the separate
 //!   `/v2/router/updatechanstatus` RPC). Unlike CLN, `cltv_expiry_delta` IS per-channel.
 //! - `pay_invoice`: fees from explicit `fee_msat` when present, else `value_sat - amt_paid_sat`.
 //!
@@ -471,6 +471,9 @@ impl NodeBackend for Lnd {
         {
             return Err(BackendError::Remote("update_policy called with no fields set".into()));
         }
+        if enabled.is_some() {
+            return Err(LndError::BadArgument("LND: enabled not adjustable via chanpolicy".into()).into());
+        }
         let channel_point = self.channel_point_for(channel).await?;
         let (transaction_identifier, output_index) = channel_point.split_once(':').ok_or_else(|| {
             LndError::BadArgument(format!(
@@ -502,18 +505,6 @@ impl NodeBackend for Lnd {
         }
         if let Some(v) = cltv_expiry_delta {
             body_obj.insert("time_lock_delta".into(), json!(v));
-        }
-        // `enabled` is intentionally not handled here. LND's `PolicyUpdateRequest` (POST `/v1/chanpolicy`) has no
-        // disabled/enabled field — including one (under any name) makes the gateway reject the whole request as
-        // "unknown field", so no fees/CLTV get applied either. Channel enable/disable is a different RPC entirely:
-        // `RouterUpdateChanStatus` (POST `/v2/router/updatechanstatus` with action ENABLE/DISABLE/AUTO). Wiring that
-        // through is a follow-on; for now we silently ignore the bool with a debug log.
-        if let Some(v) = enabled {
-            tracing::debug!(
-                channel = %channel_point,
-                enabled = v,
-                "LND update_policy: `enabled` field ignored (requires separate updatechanstatus RPC)"
-            );
         }
 
         let _: serde_json::Value =
@@ -817,6 +808,16 @@ EKvI
         let lnd = Lnd::new_with_creds(config(), VALID_PEM, b"\x01").unwrap();
         let err = lnd.update_policy("abc", None, None, None, None, None, None).await.unwrap_err();
         assert!(matches!(err, BackendError::Remote(_)));
+    }
+
+    #[tokio::test]
+    async fn update_policy_rejects_enabled() {
+        let lnd = Lnd::new_with_creds(config(), VALID_PEM, b"\x01").unwrap();
+        let err = lnd.update_policy("abc", None, None, None, None, None, Some(false)).await.unwrap_err();
+        match err {
+            BackendError::Remote(msg) => assert!(msg.contains("enabled"), "got {msg}"),
+            _ => panic!("expected Remote"),
+        }
     }
 
     #[tokio::test]

@@ -452,7 +452,7 @@ where
                 Some(policy.htlc_minimum),
                 Some(policy.htlc_maximum),
                 (!is_cln).then_some(policy.cltv_expiry_delta),
-                (!is_cln).then_some(policy.enabled),
+                None, // no backend writes `enabled`
             );
             if let Err(e) = push.await {
                 warn!(error = %e, channel = %channel_alias, "initial policy push warning");

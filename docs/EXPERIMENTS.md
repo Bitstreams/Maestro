@@ -277,18 +277,9 @@ run:
           target:
             fee_per_million: above 100
           fee_per_million: 50
-
-    - name: disable_low_capacity_channels
-      start:
-        at: 10m
-      action:
-        set_channel_policy:
-          target:
-            capacity: below 1000000
-          enabled: false
 ```
 
-The CLN backend rejects `Some` for `cltv_expiry_delta` and `enabled`; LND drops `enabled` silently. If your topology has CLN nodes and your policy touches those fields, expect per-channel failures in `maestro.log`; the action returns `Completed` regardless.
+The CLN backend rejects `Some` for `cltv_expiry_delta` and `enabled`; LND rejects `enabled`. If your topology has CLN nodes and your policy touches those fields, expect per-channel failures in `maestro.log`; the action returns `Completed` regardless.
 
 ---
 
