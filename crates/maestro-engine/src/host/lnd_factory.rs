@@ -96,17 +96,20 @@ impl LndFactory {
         }
     }
 
-    /// The readiness probe (`lncli getinfo`, `--rpcserver` pinned per node), reused by launch and resume.
+    /// The readiness probe (`lncli state` reporting `SERVER_ACTIVE`, `--rpcserver` pinned per node), reused by launch
+    /// and resume.
     fn lnd_readiness(grpc_port: u16) -> ReadinessProbe {
         ReadinessProbe {
             // Pin --rpcserver per node; lncli's default 10009 collides across multi-LND on host net. `--no-macaroons`
             // matches the daemon (run without macaroons); lncli still uses the in-container TLS cert.
+            // `lncli state` exits 0 in every state, so grep for the one that means LND has finished starting.
             command: vec![
-                "lncli".into(),
-                format!("--rpcserver=localhost:{grpc_port}"),
-                "--network=regtest".into(),
-                "--no-macaroons".into(),
-                "getinfo".into(),
+                "sh".into(),
+                "-c".into(),
+                format!(
+                    "lncli --rpcserver=localhost:{grpc_port} --network=regtest --no-macaroons state \
+                     | grep -q SERVER_ACTIVE"
+                ),
             ],
             interval: Duration::from_secs(1),
             timeout: Duration::from_secs(180),
