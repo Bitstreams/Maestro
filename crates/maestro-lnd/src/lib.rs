@@ -517,8 +517,12 @@ impl NodeBackend for Lnd {
             body_obj.insert("max_htlc_msat".into(), json!(v.to_string()));
         }
 
-        let _: serde_json::Value =
+        let response: serde_json::Value =
             self.http.call(Method::POST, "/v1/chanpolicy", Some(body)).await.map_err(LndError::Http)?;
+        // LND reports a refused value in `failed_updates` of a successful reply.
+        if let Some(failed) = response["failed_updates"].get(0) {
+            return Err(LndError::Http(HttpError::Rpc { code: -1, message: failed["update_error"].to_string() }).into());
+        }
         Ok(())
     }
 
