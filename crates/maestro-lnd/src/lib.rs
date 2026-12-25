@@ -481,30 +481,40 @@ impl NodeBackend for Lnd {
             ))
         })?;
 
+        // LND rewrites base fee, fee rate and CLTV delta on every call, so the ones not named go back as they are.
+        let (fee_base, fee_per_million, cltv_expiry_delta) = match (fee_base, fee_per_million, cltv_expiry_delta) {
+            (Some(fee_base), Some(fee_per_million), Some(cltv_expiry_delta)) => {
+                (fee_base, fee_per_million, cltv_expiry_delta)
+            }
+            _ => {
+                let (current_fee_base, current_fee_per_million, current_cltv_expiry_delta) =
+                    own_policy(&self.http, &channel_point, &self.identifier().await?).await?;
+                (
+                    fee_base.unwrap_or(current_fee_base),
+                    fee_per_million.unwrap_or(current_fee_per_million),
+                    cltv_expiry_delta.unwrap_or(current_cltv_expiry_delta),
+                )
+            }
+        };
+
         // POST /v1/chanpolicy. We always go per-channel via chan_point.
         let mut body = json!({
             "chan_point": {
                 "funding_txid_str": transaction_identifier,
                 "output_index": output_index.parse::<u32>().unwrap_or(0),
-            }
+            },
+            "base_fee_msat": fee_base.to_string(),
+            "fee_rate_ppm": fee_per_million,
+            "time_lock_delta": cltv_expiry_delta,
         });
         let body_obj = body.as_object_mut().unwrap();
 
-        if let Some(v) = fee_base {
-            body_obj.insert("base_fee_msat".into(), json!(v.to_string()));
-        }
-        if let Some(v) = fee_per_million {
-            body_obj.insert("fee_rate_ppm".into(), json!(v));
-        }
         if let Some(v) = htlc_minimum {
             body_obj.insert("min_htlc_msat".into(), json!(v.to_string()));
             body_obj.insert("min_htlc_msat_specified".into(), json!(true));
         }
         if let Some(v) = htlc_maximum {
             body_obj.insert("max_htlc_msat".into(), json!(v.to_string()));
-        }
-        if let Some(v) = cltv_expiry_delta {
-            body_obj.insert("time_lock_delta".into(), json!(v));
         }
 
         let _: serde_json::Value =
@@ -606,6 +616,37 @@ struct AddInvoiceResp {
 }
 
 // --- helpers --------------------------------------------------------------
+
+/// Call `/v1/graph/edge` and return the base fee, fee rate and CLTV delta LND holds for `public_key`'s end of the
+/// channel.
+async fn own_policy(http: &HttpClient, channel_point: &str, public_key: &str) -> Result<(u32, u32, u16), LndError> {
+    #[derive(Deserialize)]
+    struct Resp {
+        node1_pub: String,
+        node2_pub: String,
+        node1_policy: Option<Policy>,
+        node2_policy: Option<Policy>,
+    }
+    #[derive(Deserialize)]
+    struct Policy {
+        fee_base_msat: String,
+        fee_rate_milli_msat: String,
+        time_lock_delta: u16,
+    }
+
+    let path = format!("/v1/graph/edge/0?chan_point={channel_point}");
+    let response: Resp = http.call(Method::GET, &path, None).await?;
+    let policy = if response.node1_pub == public_key {
+        response.node1_policy
+    } else if response.node2_pub == public_key {
+        response.node2_policy
+    } else {
+        None
+    };
+    policy
+        .and_then(|p| Some((p.fee_base_msat.parse().ok()?, p.fee_rate_milli_msat.parse().ok()?, p.time_lock_delta)))
+        .ok_or_else(|| LndError::BadResponse(format!("no policy of this node for channel {channel_point}")))
+}
 
 /// Produce canonical big-endian funding-transaction-identifier hex from either form LND may return. Wire
 /// `funding_txid_bytes` is little-endian (Bitcoin internal byte order); the conventional display form (and what
