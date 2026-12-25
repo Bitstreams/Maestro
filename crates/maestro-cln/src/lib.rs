@@ -347,8 +347,13 @@ impl NodeBackend for Cln {
         if let Some(v) = htlc_maximum {
             params.insert("htlcmax".into(), json!(v));
         }
-        let _: serde_json::Value =
+        let response: serde_json::Value =
             self.http.call("setchannel", serde_json::Value::Object(params)).await.map_err(ClnError::Http)?;
+        // CLN moves an HTLC limit it will not take to its own bound and says so in a warning of a successful reply.
+        let set = &response["channels"][0];
+        if let Some(warning) = set.get("warning_htlcmin_too_low").or(set.get("warning_htlcmax_too_high")) {
+            return Err(ClnError::Http(HttpError::Rpc { code: -1, message: warning.to_string() }).into());
+        }
         Ok(())
     }
 
