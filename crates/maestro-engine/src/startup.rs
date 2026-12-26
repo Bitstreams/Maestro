@@ -9,7 +9,7 @@ use crate::backends::BackendRegistry;
 use futures::stream::{self, StreamExt};
 use maestro_backend::AliasMap;
 use maestro_backend::SettlementBackend;
-use maestro_types::{Network, NetworkEvent};
+use maestro_types::{Network, NetworkEvent, PolicyChange};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
@@ -445,17 +445,18 @@ where
         let policy = ch.policy.clone();
         let channel_alias = channel_alias.clone();
         Some(async move {
-            let push = backend.update_policy(
-                &daemon_identifier,
-                Some(policy.fee_base),
-                Some(policy.fee_per_million),
-                Some(policy.htlc_minimum),
-                Some(policy.htlc_maximum),
-                (!is_cln).then_some(policy.cltv_expiry_delta),
-                None, // no backend writes `enabled`
-            );
-            if let Err(e) = push.await {
-                warn!(error = %e, channel = %channel_alias, "initial policy push warning");
+            let changes = [
+                Some(PolicyChange::FeeBase(policy.fee_base)),
+                Some(PolicyChange::FeePerMillion(policy.fee_per_million)),
+                Some(PolicyChange::HtlcMinimum(policy.htlc_minimum)),
+                Some(PolicyChange::HtlcMaximum(policy.htlc_maximum)),
+                (!is_cln).then_some(PolicyChange::CltvExpiryDelta(policy.cltv_expiry_delta)),
+                // no backend writes `enabled`
+            ];
+            for change in changes.into_iter().flatten() {
+                if let Err(e) = backend.update_policy(&daemon_identifier, change).await {
+                    warn!(error = %e, channel = %channel_alias, "initial policy push warning");
+                }
             }
         })
     }))

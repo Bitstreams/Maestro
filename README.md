@@ -94,7 +94,7 @@ run:
 | `stop_node`         | `graceful` = daemon RPC stop; `crash` = SIGKILL the container. | `target` | `mode` |
 | `open_channel`      | Open a channel between two aliases. | `source`, `destination`, `capacity` | — |
 | `close_channel`     | `cooperative` = mutual close; `unilateral` = force-close. | `identifier` | `kind` |
-| `set_channel_policy`| Update fees/CLTV/HTLC bounds/enabled on matched channels. | `target` | every policy field optional |
+| `set_channel_policy`| Update fees/CLTV/HTLC bounds/enabled on matched channels. | `target`, exactly one policy field | — |
 | `snapshot`          | Capture ground truth, per-observer probability curves, and per-(observer, edge) Brier + hop distance into a `<task>.tar.gzip` archive (`topology.json`, `state/`, `beliefs/`, `brier_scores.jsonl`); drops a `graph_snapshot` pointer into `events.jsonl`. | `target` | — |
 
 ### Targets

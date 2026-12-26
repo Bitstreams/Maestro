@@ -24,7 +24,7 @@ pub use snapshot::{LndEdge, LndState, beliefs_from_state, snapshot_state};
 use async_trait::async_trait;
 use futures::stream::{BoxStream, StreamExt};
 use maestro_backend::{AliasMap, BackendError, NodeBackend, RawBeliefState};
-use maestro_types::{Close, Implementation, Network, NetworkEvent, StopMode};
+use maestro_types::{Close, Implementation, Network, NetworkEvent, PolicyChange, StopMode};
 use reqwest::Method;
 use serde::Deserialize;
 use serde_json::json;
@@ -452,28 +452,19 @@ impl NodeBackend for Lnd {
         Ok(())
     }
 
-    async fn update_policy(
-        &self,
-        channel: &str,
-        fee_base: Option<u32>,
-        fee_per_million: Option<u32>,
-        htlc_minimum: Option<u64>,
-        htlc_maximum: Option<u64>,
-        cltv_expiry_delta: Option<u16>,
-        enabled: Option<bool>,
-    ) -> Result<(), BackendError> {
-        if fee_base.is_none()
-            && fee_per_million.is_none()
-            && htlc_minimum.is_none()
-            && htlc_maximum.is_none()
-            && cltv_expiry_delta.is_none()
-            && enabled.is_none()
-        {
-            return Err(BackendError::Remote("update_policy called with no fields set".into()));
-        }
-        if enabled.is_some() {
-            return Err(LndError::BadArgument("LND: enabled not adjustable via chanpolicy".into()).into());
-        }
+    async fn update_policy(&self, channel: &str, change: PolicyChange) -> Result<(), BackendError> {
+        let named = match change {
+            PolicyChange::FeeBase(value) => vec![("base_fee_msat", json!(value.to_string()))],
+            PolicyChange::FeePerMillion(value) => vec![("fee_rate_ppm", json!(value))],
+            PolicyChange::HtlcMinimum(value) => {
+                vec![("min_htlc_msat", json!(value.to_string())), ("min_htlc_msat_specified", json!(true))]
+            }
+            PolicyChange::HtlcMaximum(value) => vec![("max_htlc_msat", json!(value.to_string()))],
+            PolicyChange::CltvExpiryDelta(value) => vec![("time_lock_delta", json!(value))],
+            PolicyChange::Enabled(_) => {
+                return Err(LndError::BadArgument("LND: enabled not adjustable via chanpolicy".into()).into());
+            }
+        };
         let channel_point = self.channel_point_for(channel).await?;
         let (transaction_identifier, output_index) = channel_point.split_once(':').ok_or_else(|| {
             LndError::BadArgument(format!(
@@ -482,20 +473,8 @@ impl NodeBackend for Lnd {
         })?;
 
         // LND rewrites base fee, fee rate and CLTV delta on every call, so the ones not named go back as they are.
-        let (fee_base, fee_per_million, cltv_expiry_delta) = match (fee_base, fee_per_million, cltv_expiry_delta) {
-            (Some(fee_base), Some(fee_per_million), Some(cltv_expiry_delta)) => {
-                (fee_base, fee_per_million, cltv_expiry_delta)
-            }
-            _ => {
-                let (current_fee_base, current_fee_per_million, current_cltv_expiry_delta) =
-                    own_policy(&self.http, &channel_point, &self.identifier().await?).await?;
-                (
-                    fee_base.unwrap_or(current_fee_base),
-                    fee_per_million.unwrap_or(current_fee_per_million),
-                    cltv_expiry_delta.unwrap_or(current_cltv_expiry_delta),
-                )
-            }
-        };
+        let (fee_base, fee_per_million, cltv_expiry_delta) =
+            own_policy(&self.http, &channel_point, &self.identifier().await?).await?;
 
         // POST /v1/chanpolicy. We always go per-channel via chan_point.
         let mut body = json!({
@@ -507,14 +486,8 @@ impl NodeBackend for Lnd {
             "fee_rate_ppm": fee_per_million,
             "time_lock_delta": cltv_expiry_delta,
         });
-        let body_obj = body.as_object_mut().unwrap();
-
-        if let Some(v) = htlc_minimum {
-            body_obj.insert("min_htlc_msat".into(), json!(v.to_string()));
-            body_obj.insert("min_htlc_msat_specified".into(), json!(true));
-        }
-        if let Some(v) = htlc_maximum {
-            body_obj.insert("max_htlc_msat".into(), json!(v.to_string()));
+        for (field, value) in named {
+            body[field] = value;
         }
 
         let response: serde_json::Value =
@@ -849,16 +822,9 @@ EKvI
     }
 
     #[tokio::test]
-    async fn update_policy_rejects_empty() {
-        let lnd = Lnd::new_with_creds(config(), VALID_PEM, b"\x01").unwrap();
-        let err = lnd.update_policy("abc", None, None, None, None, None, None).await.unwrap_err();
-        assert!(matches!(err, BackendError::Remote(_)));
-    }
-
-    #[tokio::test]
     async fn update_policy_rejects_enabled() {
         let lnd = Lnd::new_with_creds(config(), VALID_PEM, b"\x01").unwrap();
-        let err = lnd.update_policy("abc", None, None, None, None, None, Some(false)).await.unwrap_err();
+        let err = lnd.update_policy("abc", PolicyChange::Enabled(false)).await.unwrap_err();
         match err {
             BackendError::Remote(msg) => assert!(msg.contains("enabled"), "got {msg}"),
             _ => panic!("expected Remote"),
@@ -871,7 +837,7 @@ EKvI
         // can't reach a real LND in this test setup — so the call must error (either lookup-miss after a
         // failed refresh, or transport failure during the refresh itself). Both shapes are acceptable failures.
         let lnd = Lnd::new_with_creds(config(), VALID_PEM, b"\x01").unwrap();
-        assert!(lnd.update_policy("not-a-channel-id", Some(1000), None, None, None, None, None).await.is_err());
+        assert!(lnd.update_policy("not-a-channel-id", PolicyChange::FeeBase(1000)).await.is_err());
     }
 
     #[tokio::test]

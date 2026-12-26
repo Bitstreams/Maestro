@@ -1,7 +1,7 @@
 //! Core Lightning node backend over CLNRest (plain HTTP).
 //!
 //! Spec divergence: `update_policy` covers `feebase/feeppm/htlcmin/htlcmax` only. `cltv_expiry_delta` (node-wide in
-//! CLN) and `enabled` (gossip-level) produce `BackendError::Remote` when `Some` rather than a silent drop.
+//! CLN) and `enabled` (gossip-level) produce `BackendError::Remote` rather than a silent drop.
 
 mod events;
 
@@ -18,7 +18,7 @@ pub use snapshot::{ClnEdge, ClnState, beliefs_from_state, snapshot_state};
 use async_trait::async_trait;
 use futures::stream::{BoxStream, StreamExt};
 use maestro_backend::{AliasMap, BackendError, NodeBackend, RawBeliefState};
-use maestro_types::{Close, Implementation, Network, NetworkEvent, StopMode};
+use maestro_types::{Close, Implementation, Network, NetworkEvent, PolicyChange, StopMode};
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -313,42 +313,19 @@ impl NodeBackend for Cln {
         Ok(())
     }
 
-    async fn update_policy(
-        &self,
-        channel: &str,
-        fee_base: Option<u32>,
-        fee_per_million: Option<u32>,
-        htlc_minimum: Option<u64>,
-        htlc_maximum: Option<u64>,
-        cltv_expiry_delta: Option<u16>,
-        enabled: Option<bool>,
-    ) -> Result<(), BackendError> {
-        if cltv_expiry_delta.is_some() {
-            return Err(ClnError::UnsupportedPolicyField("cltv_expiry_delta").into());
-        }
-        if enabled.is_some() {
-            return Err(ClnError::UnsupportedPolicyField("enabled").into());
-        }
-        if fee_base.is_none() && fee_per_million.is_none() && htlc_minimum.is_none() && htlc_maximum.is_none() {
-            return Err(BackendError::Remote("update_policy called with no fields set".into()));
-        }
-
-        let mut params = serde_json::Map::new();
-        params.insert("id".into(), json!(channel));
-        if let Some(v) = fee_base {
-            params.insert("feebase".into(), json!(v));
-        }
-        if let Some(v) = fee_per_million {
-            params.insert("feeppm".into(), json!(v));
-        }
-        if let Some(v) = htlc_minimum {
-            params.insert("htlcmin".into(), json!(v));
-        }
-        if let Some(v) = htlc_maximum {
-            params.insert("htlcmax".into(), json!(v));
-        }
+    async fn update_policy(&self, channel: &str, change: PolicyChange) -> Result<(), BackendError> {
+        let (parameter, value) = match change {
+            PolicyChange::FeeBase(value) => ("feebase", json!(value)),
+            PolicyChange::FeePerMillion(value) => ("feeppm", json!(value)),
+            PolicyChange::HtlcMinimum(value) => ("htlcmin", json!(value)),
+            PolicyChange::HtlcMaximum(value) => ("htlcmax", json!(value)),
+            PolicyChange::CltvExpiryDelta(_) => {
+                return Err(ClnError::UnsupportedPolicyField("cltv_expiry_delta").into());
+            }
+            PolicyChange::Enabled(_) => return Err(ClnError::UnsupportedPolicyField("enabled").into()),
+        };
         let response: serde_json::Value =
-            self.http.call("setchannel", serde_json::Value::Object(params)).await.map_err(ClnError::Http)?;
+            self.http.call("setchannel", json!({ "id": channel, parameter: value })).await.map_err(ClnError::Http)?;
         // CLN moves an HTLC limit it will not take to its own bound and says so in a warning of a successful reply.
         let set = &response["channels"][0];
         if let Some(warning) = set.get("warning_htlcmin_too_low").or(set.get("warning_htlcmax_too_high")) {
@@ -586,7 +563,7 @@ mod tests {
     #[tokio::test]
     async fn update_policy_rejects_cltv_expiry_delta() {
         let cln = Cln::new(config()).unwrap();
-        let err = cln.update_policy("123x1x1", None, None, None, None, Some(40), None).await.unwrap_err();
+        let err = cln.update_policy("123x1x1", PolicyChange::CltvExpiryDelta(40)).await.unwrap_err();
         match err {
             BackendError::Remote(msg) => {
                 assert!(msg.contains("cltv_expiry_delta"), "got {msg}");
@@ -598,19 +575,9 @@ mod tests {
     #[tokio::test]
     async fn update_policy_rejects_enabled() {
         let cln = Cln::new(config()).unwrap();
-        let err = cln.update_policy("123x1x1", None, None, None, None, None, Some(false)).await.unwrap_err();
+        let err = cln.update_policy("123x1x1", PolicyChange::Enabled(false)).await.unwrap_err();
         match err {
             BackendError::Remote(msg) => assert!(msg.contains("enabled"), "got {msg}"),
-            _ => panic!("expected Remote"),
-        }
-    }
-
-    #[tokio::test]
-    async fn update_policy_rejects_empty() {
-        let cln = Cln::new(config()).unwrap();
-        let err = cln.update_policy("123x1x1", None, None, None, None, None, None).await.unwrap_err();
-        match err {
-            BackendError::Remote(msg) => assert!(msg.contains("no fields"), "got {msg}"),
             _ => panic!("expected Remote"),
         }
     }

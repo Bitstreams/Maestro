@@ -134,24 +134,18 @@ impl TryFrom<RawExperiment> for Experiment {
                 check_reference(name, &valid_names, &mut errs, "stop.with");
             }
 
-            match &task.action {
-                Action::Payment(p) => {
-                    let path = format!("run.tasks.{}.action.payment.amount", task.name);
-                    p.amount.validate(&mut errs, &path);
-                    validate_payment(p, &task.name, &mut errs);
-                    // Streaming + on_completion + no count = runs forever.
-                    if p.rate.is_some() && p.count.is_none() && matches!(task.stop, Stop::OnCompletion) {
-                        errs.push(format!(
-                            "task `{}` is a streaming Payment with no `count` and \
-                             `stop: on_completion`; it would run forever",
-                            task.name
-                        ));
-                    }
+            if let Action::Payment(p) = &task.action {
+                let path = format!("run.tasks.{}.action.payment.amount", task.name);
+                p.amount.validate(&mut errs, &path);
+                validate_payment(p, &task.name, &mut errs);
+                // Streaming + on_completion + no count = runs forever.
+                if p.rate.is_some() && p.count.is_none() && matches!(task.stop, Stop::OnCompletion) {
+                    errs.push(format!(
+                        "task `{}` is a streaming Payment with no `count` and \
+                         `stop: on_completion`; it would run forever",
+                        task.name
+                    ));
                 }
-                Action::SetChannelPolicy(s) if !s.has_any_field() => {
-                    errs.push(format!("task `{}` set_channel_policy must set at least one policy field", task.name));
-                }
-                _ => {}
             }
         }
 
@@ -418,7 +412,7 @@ run:
           target: all
 "#;
         let err = parse_str(yaml).unwrap_err();
-        assert!(err.to_string().contains("at least one policy field"));
+        assert!(err.to_string().contains("no variant of enum PolicyChange"));
     }
 
     #[test]

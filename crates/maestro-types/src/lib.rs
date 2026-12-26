@@ -9,4 +9,4 @@ mod network;
 
 pub use event::NetworkEvent;
 pub use identifier::{IdentifierError, RESERVED_KEYWORDS, deserialize_shape, validate_shape};
-pub use network::{Channel, ChannelPolicy, Close, Implementation, Network, Node, StopMode};
+pub use network::{Channel, ChannelPolicy, Close, Implementation, Network, Node, PolicyChange, StopMode};

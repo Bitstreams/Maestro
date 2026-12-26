@@ -20,7 +20,7 @@ use async_trait::async_trait;
 use futures::stream::BoxStream;
 use maestro_backend::{BackendError, BlockHash, NodeBackend, RawBeliefState, SettlementBackend, TransactionIdentifier};
 use maestro_experiment::SeedRegistry;
-use maestro_types::{Close, Implementation, Network, NetworkEvent, StopMode};
+use maestro_types::{Close, Implementation, Network, NetworkEvent, PolicyChange, StopMode};
 
 use crate::actions::ActionContext;
 use crate::actions::lifecycle::NodeFactory;
@@ -30,24 +30,11 @@ use maestro_backend::AliasMap;
 
 // ---------- MockBackend ----------------------------------------------------
 
-/// Recorded `update_policy` call. Mirrors the trait's flat parameters so test assertions can inspect each field
-/// directly.
-#[derive(Debug, Default, Clone, PartialEq)]
-pub struct UpdatePolicyCall {
-    pub channel: String,
-    pub fee_base: Option<u32>,
-    pub fee_per_million: Option<u32>,
-    pub htlc_minimum: Option<u64>,
-    pub htlc_maximum: Option<u64>,
-    pub cltv_expiry_delta: Option<u16>,
-    pub enabled: Option<bool>,
-}
-
 #[derive(Debug, Default, Clone)]
 pub struct BackendCalls {
     pub open_channel: Vec<(String, u64)>, // (peer_public_key, capacity)
     pub close_channel: Vec<(String, Close)>,
-    pub update_policy: Vec<UpdatePolicyCall>,
+    pub update_policy: Vec<(String, PolicyChange)>,
     pub pay_invoice: Vec<String>,
     pub new_invoice: Vec<u64>,
     pub connect_peer: Vec<(String, String)>,
@@ -158,25 +145,8 @@ impl NodeBackend for MockBackend {
         }
         Ok(())
     }
-    async fn update_policy(
-        &self,
-        channel: &str,
-        fee_base: Option<u32>,
-        fee_per_million: Option<u32>,
-        htlc_minimum: Option<u64>,
-        htlc_maximum: Option<u64>,
-        cltv_expiry_delta: Option<u16>,
-        enabled: Option<bool>,
-    ) -> Result<(), BackendError> {
-        self.calls.lock().unwrap().update_policy.push(UpdatePolicyCall {
-            channel: channel.into(),
-            fee_base,
-            fee_per_million,
-            htlc_minimum,
-            htlc_maximum,
-            cltv_expiry_delta,
-            enabled,
-        });
+    async fn update_policy(&self, channel: &str, change: PolicyChange) -> Result<(), BackendError> {
+        self.calls.lock().unwrap().update_policy.push((channel.into(), change));
         if self.pop_force_error() {
             return Err(BackendError::Remote("forced fault".into()));
         }

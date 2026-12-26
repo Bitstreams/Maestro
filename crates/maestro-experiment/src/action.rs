@@ -1,7 +1,7 @@
 use crate::distribution::Distribution;
 use crate::target::{ChannelTarget, NodeTarget};
 use crate::time::deserialize_duration;
-use maestro_types::{ChannelPolicy, Close, Implementation, StopMode, deserialize_shape};
+use maestro_types::{ChannelPolicy, Close, Implementation, PolicyChange, StopMode, deserialize_shape};
 use serde::de::Error as DeError;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::time::Duration;
@@ -98,40 +98,20 @@ pub struct CloseChannel {
 #[serde(deny_unknown_fields)]
 pub struct SetChannelPolicy {
     pub target: ChannelTarget,
-    #[serde(default)]
-    pub fee_base: Option<u32>,
-    #[serde(default)]
-    pub fee_per_million: Option<u32>,
-    #[serde(default)]
-    pub htlc_minimum: Option<u64>,
-    #[serde(default)]
-    pub htlc_maximum: Option<u64>,
-    #[serde(default)]
-    pub cltv_expiry_delta: Option<u16>,
-    #[serde(default)]
-    pub enabled: Option<bool>,
+    #[serde(flatten)]
+    pub change: PolicyChange,
 }
 
 impl SetChannelPolicy {
-    pub fn has_any_field(&self) -> bool {
-        self.fee_base.is_some()
-            || self.fee_per_million.is_some()
-            || self.htlc_minimum.is_some()
-            || self.htlc_maximum.is_some()
-            || self.cltv_expiry_delta.is_some()
-            || self.enabled.is_some()
-    }
-
-    /// `current` with every `Some` field overlaid.
+    /// `current` with the change applied.
     pub fn overlay(&self, current: &ChannelPolicy) -> ChannelPolicy {
-        ChannelPolicy {
-            fee_base: self.fee_base.unwrap_or(current.fee_base),
-            fee_per_million: self.fee_per_million.unwrap_or(current.fee_per_million),
-            htlc_minimum: self.htlc_minimum.unwrap_or(current.htlc_minimum),
-            htlc_maximum: self.htlc_maximum.unwrap_or(current.htlc_maximum),
-            cltv_expiry_delta: self.cltv_expiry_delta.unwrap_or(current.cltv_expiry_delta),
-            enabled: self.enabled.unwrap_or(current.enabled),
-            ..current.clone()
+        match self.change {
+            PolicyChange::FeeBase(fee_base) => ChannelPolicy { fee_base, ..current.clone() },
+            PolicyChange::FeePerMillion(fee_per_million) => ChannelPolicy { fee_per_million, ..current.clone() },
+            PolicyChange::HtlcMinimum(htlc_minimum) => ChannelPolicy { htlc_minimum, ..current.clone() },
+            PolicyChange::HtlcMaximum(htlc_maximum) => ChannelPolicy { htlc_maximum, ..current.clone() },
+            PolicyChange::CltvExpiryDelta(cltv_expiry_delta) => ChannelPolicy { cltv_expiry_delta, ..current.clone() },
+            PolicyChange::Enabled(enabled) => ChannelPolicy { enabled, ..current.clone() },
         }
     }
 }
@@ -338,55 +318,34 @@ open_channel:
     }
 
     #[test]
-    fn set_channel_policy_partial() {
-        let yaml = "set_channel_policy:\n  target: all\n  fee_per_million: 250\n";
-        let a: Action = crate::test_support::parse_yaml(yaml).unwrap();
-        match a {
-            Action::SetChannelPolicy(p) => {
-                assert!(p.has_any_field());
-                assert_eq!(p.fee_per_million, Some(250));
-                assert_eq!(p.fee_base, None);
+    fn set_channel_policy_every_field_parses() {
+        // Catches accidental renames or removals.
+        for (field, change) in [
+            ("fee_base: 1000", PolicyChange::FeeBase(1000)),
+            ("fee_per_million: 250", PolicyChange::FeePerMillion(250)),
+            ("htlc_minimum: 1", PolicyChange::HtlcMinimum(1)),
+            ("htlc_maximum: 990000000", PolicyChange::HtlcMaximum(990_000_000)),
+            ("cltv_expiry_delta: 40", PolicyChange::CltvExpiryDelta(40)),
+            ("enabled: false", PolicyChange::Enabled(false)),
+        ] {
+            let yaml = format!("set_channel_policy:\n  target: all\n  {field}\n");
+            match crate::test_support::parse_yaml::<Action>(&yaml).unwrap() {
+                Action::SetChannelPolicy(p) => assert_eq!(p.change, change),
+                other => panic!("expected SetChannelPolicy, got {other:?}"),
             }
-            other => panic!("expected SetChannelPolicy, got {other:?}"),
         }
     }
 
     #[test]
-    fn set_channel_policy_empty_has_any_field_false() {
+    fn set_channel_policy_rejects_no_field() {
         let yaml = "set_channel_policy:\n  target: all\n";
-        let a: Action = crate::test_support::parse_yaml(yaml).unwrap();
-        match a {
-            Action::SetChannelPolicy(p) => assert!(!p.has_any_field()),
-            other => panic!("expected SetChannelPolicy, got {other:?}"),
-        }
+        assert!(crate::test_support::parse_yaml::<Action>(yaml).is_err());
     }
 
     #[test]
-    fn set_channel_policy_full_all_fields_parse() {
-        // Every settable policy field with non-default values. Catches accidental renames or removals.
-        let yaml = r#"
-set_channel_policy:
-  target: all
-  fee_base: 1000
-  fee_per_million: 250
-  htlc_minimum: 1
-  htlc_maximum: 990000000
-  cltv_expiry_delta: 40
-  enabled: false
-"#;
-        let a: Action = crate::test_support::parse_yaml(yaml).unwrap();
-        match a {
-            Action::SetChannelPolicy(p) => {
-                assert_eq!(p.fee_base, Some(1000));
-                assert_eq!(p.fee_per_million, Some(250));
-                assert_eq!(p.htlc_minimum, Some(1));
-                assert_eq!(p.htlc_maximum, Some(990_000_000));
-                assert_eq!(p.cltv_expiry_delta, Some(40));
-                assert_eq!(p.enabled, Some(false));
-                assert!(p.has_any_field());
-            }
-            other => panic!("expected SetChannelPolicy, got {other:?}"),
-        }
+    fn set_channel_policy_rejects_two_fields() {
+        let yaml = "set_channel_policy:\n  target: all\n  fee_base: 1000\n  fee_per_million: 250\n";
+        assert!(crate::test_support::parse_yaml::<Action>(yaml).is_err());
     }
 
     #[test]

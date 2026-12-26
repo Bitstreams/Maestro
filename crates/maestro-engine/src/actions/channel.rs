@@ -156,10 +156,6 @@ pub async fn handle_set_policy(
     if let Some(o) = check_cancelled(&cancel) {
         return o;
     }
-    if !action.has_any_field() {
-        warn!("SetChannelPolicy: no fields to update; treating as no-op");
-        return ActionOutcome::Completed;
-    }
 
     let net = ctx.state.network_read().await;
     let channels = resolve_channels(&action.target, &net);
@@ -189,15 +185,7 @@ pub async fn handle_set_policy(
             warn!(node = %owner_alias, "SetChannelPolicy: owner backend not registered; skipping");
             continue;
         };
-        let push = backend.update_policy(
-            &daemon_identifier,
-            action.fee_base,
-            action.fee_per_million,
-            action.htlc_minimum,
-            action.htlc_maximum,
-            action.cltv_expiry_delta,
-            action.enabled,
-        );
+        let push = backend.update_policy(&daemon_identifier, action.change);
         match push.await {
             Ok(()) => {
                 let _ = ctx.events_sender.send(NetworkEvent::PolicyChanged {
@@ -218,7 +206,7 @@ mod tests {
     use super::*;
     use crate::test_support::{add_test_channel, add_test_node, build_test_ctx};
     use maestro_experiment::{ChannelTarget, Comparison, TargetKeyword};
-    use maestro_types::{Close, Network, NetworkEvent};
+    use maestro_types::{Close, Network, NetworkEvent, PolicyChange};
     use tokio_util::sync::CancellationToken;
 
     // ---------- handle_open ---------------------------------------------
@@ -563,31 +551,6 @@ mod tests {
     // ---------- handle_set_policy ---------------------------------------
 
     #[tokio::test]
-    async fn set_policy_no_fields_is_noop() {
-        let tc = build_test_ctx(Network::new(), None);
-        let alice = add_test_node(&tc.ctx, "alice", "pk-alice").await;
-        let _bob = add_test_node(&tc.ctx, "bob", "pk-bob").await;
-        add_test_channel(&tc.ctx, "ab_f", "alice", "bob", 1_000_000, "daemon-ab").await;
-
-        let outcome = handle_set_policy(
-            tc.ctx.clone(),
-            SetChannelPolicy {
-                target: ChannelTarget::Identifier("ab_f".into()),
-                fee_base: None,
-                fee_per_million: None,
-                htlc_minimum: None,
-                htlc_maximum: None,
-                cltv_expiry_delta: None,
-                enabled: None,
-            },
-            CancellationToken::new(),
-        )
-        .await;
-        assert_eq!(outcome, ActionOutcome::Completed);
-        assert_eq!(alice.calls().update_policy.len(), 0);
-    }
-
-    #[tokio::test]
     async fn set_policy_dispatches_per_resolved_channel() {
         let tc = build_test_ctx(Network::new(), None);
         let alice = add_test_node(&tc.ctx, "alice", "pk-alice").await;
@@ -600,12 +563,7 @@ mod tests {
             tc.ctx.clone(),
             SetChannelPolicy {
                 target: ChannelTarget::Keyword(TargetKeyword::All),
-                fee_base: Some(2000),
-                fee_per_million: None,
-                htlc_minimum: None,
-                htlc_maximum: None,
-                cltv_expiry_delta: None,
-                enabled: None,
+                change: PolicyChange::FeeBase(2000),
             },
             CancellationToken::new(),
         )
@@ -615,13 +573,12 @@ mod tests {
         // ab is owned by alice → alice's backend gets the call.
         let alice_calls = alice.calls();
         assert_eq!(alice_calls.update_policy.len(), 1);
-        assert_eq!(alice_calls.update_policy[0].channel, "d-ab");
-        assert_eq!(alice_calls.update_policy[0].fee_base, Some(2000));
+        assert_eq!(alice_calls.update_policy[0], ("d-ab".to_string(), PolicyChange::FeeBase(2000)));
 
         // bc is owned by bob → bob's backend.
         let bob_calls = bob.calls();
         assert_eq!(bob_calls.update_policy.len(), 1);
-        assert_eq!(bob_calls.update_policy[0].channel, "d-bc");
+        assert_eq!(bob_calls.update_policy[0].0, "d-bc");
     }
 
     #[tokio::test]
@@ -636,12 +593,7 @@ mod tests {
                     comparison: Comparison::Above,
                     value: u64::MAX - 1,
                 }]),
-                fee_base: Some(1),
-                fee_per_million: None,
-                htlc_minimum: None,
-                htlc_maximum: None,
-                cltv_expiry_delta: None,
-                enabled: None,
+                change: PolicyChange::FeeBase(1),
             },
             CancellationToken::new(),
         )
@@ -665,12 +617,7 @@ mod tests {
             tc.ctx.clone(),
             SetChannelPolicy {
                 target: ChannelTarget::Keyword(TargetKeyword::All),
-                fee_base: Some(2000),
-                fee_per_million: None,
-                htlc_minimum: None,
-                htlc_maximum: None,
-                cltv_expiry_delta: None,
-                enabled: None,
+                change: PolicyChange::FeeBase(2000),
             },
             CancellationToken::new(),
         )
@@ -681,20 +628,6 @@ mod tests {
         assert_eq!(bob.calls().update_policy.len(), 1);
     }
 
-    /// Builds a `SetChannelPolicy` with `target` set and every other field None. Test helper for the per-field tests
-    /// below — each test sets exactly one field via destructuring.
-    fn empty_set_policy(target: ChannelTarget) -> SetChannelPolicy {
-        SetChannelPolicy {
-            target,
-            fee_base: None,
-            fee_per_million: None,
-            htlc_minimum: None,
-            htlc_maximum: None,
-            cltv_expiry_delta: None,
-            enabled: None,
-        }
-    }
-
     #[tokio::test]
     async fn set_policy_each_field_routes_through_to_backend() {
         let tc = build_test_ctx(Network::new(), None);
@@ -702,71 +635,20 @@ mod tests {
         let _bob = add_test_node(&tc.ctx, "bob", "pk-bob").await;
         add_test_channel(&tc.ctx, "ab", "alice", "bob", 1_000_000, "d-ab").await;
 
-        // Each policy field gets its own one-off action so we can verify the per-field wiring in isolation. If somebody
-        // wires fee_base into the htlc_minimum slot, exactly one of these will catch it.
-        let actions = vec![
-            SetChannelPolicy { fee_base: Some(2_000), ..empty_set_policy(ChannelTarget::Identifier("ab".into())) },
-            SetChannelPolicy { fee_per_million: Some(50), ..empty_set_policy(ChannelTarget::Identifier("ab".into())) },
-            SetChannelPolicy { htlc_minimum: Some(1_500), ..empty_set_policy(ChannelTarget::Identifier("ab".into())) },
-            SetChannelPolicy {
-                htlc_maximum: Some(900_000),
-                ..empty_set_policy(ChannelTarget::Identifier("ab".into()))
-            },
-            SetChannelPolicy {
-                cltv_expiry_delta: Some(72),
-                ..empty_set_policy(ChannelTarget::Identifier("ab".into()))
-            },
-            SetChannelPolicy { enabled: Some(false), ..empty_set_policy(ChannelTarget::Identifier("ab".into())) },
+        let changes = [
+            PolicyChange::FeeBase(2_000),
+            PolicyChange::FeePerMillion(50),
+            PolicyChange::HtlcMinimum(1_500),
+            PolicyChange::HtlcMaximum(900_000),
+            PolicyChange::CltvExpiryDelta(72),
+            PolicyChange::Enabled(false),
         ];
-        for a in actions {
-            handle_set_policy(tc.ctx.clone(), a, CancellationToken::new()).await;
+        for change in changes {
+            let action = SetChannelPolicy { target: ChannelTarget::Identifier("ab".into()), change };
+            handle_set_policy(tc.ctx.clone(), action, CancellationToken::new()).await;
         }
-        let calls = alice.calls();
-        assert_eq!(calls.update_policy.len(), 6, "each of the six fields produced one call");
-        // Each call should have set exactly its named field — all others None.
-        let by_field: Vec<_> = calls.update_policy.iter().collect();
-        assert_eq!(by_field[0].fee_base, Some(2_000));
-        assert!(by_field[0].fee_per_million.is_none() && by_field[0].htlc_minimum.is_none());
-        assert_eq!(by_field[1].fee_per_million, Some(50));
-        assert_eq!(by_field[2].htlc_minimum, Some(1_500));
-        assert_eq!(by_field[3].htlc_maximum, Some(900_000));
-        assert_eq!(by_field[4].cltv_expiry_delta, Some(72));
-        assert_eq!(by_field[5].enabled, Some(false));
-    }
-
-    #[tokio::test]
-    async fn set_policy_composite_update_passes_all_fields_together() {
-        // Some daemons accept a multi-field update in one call. The handler must pass every set field to the backend
-        // in a single `update_policy` invocation, not split into N calls.
-        let tc = build_test_ctx(Network::new(), None);
-        let alice = add_test_node(&tc.ctx, "alice", "pk-alice").await;
-        let _bob = add_test_node(&tc.ctx, "bob", "pk-bob").await;
-        add_test_channel(&tc.ctx, "ab", "alice", "bob", 1_000_000, "d-ab").await;
-
-        handle_set_policy(
-            tc.ctx.clone(),
-            SetChannelPolicy {
-                target: ChannelTarget::Identifier("ab".into()),
-                fee_base: Some(500),
-                fee_per_million: Some(20),
-                htlc_minimum: Some(1),
-                htlc_maximum: Some(100_000),
-                cltv_expiry_delta: Some(40),
-                enabled: Some(true),
-            },
-            CancellationToken::new(),
-        )
-        .await;
-
-        let calls = alice.calls();
-        assert_eq!(calls.update_policy.len(), 1, "composite update is one backend call, not many");
-        let call = &calls.update_policy[0];
-        assert_eq!(call.fee_base, Some(500));
-        assert_eq!(call.fee_per_million, Some(20));
-        assert_eq!(call.htlc_minimum, Some(1));
-        assert_eq!(call.htlc_maximum, Some(100_000));
-        assert_eq!(call.cltv_expiry_delta, Some(40));
-        assert_eq!(call.enabled, Some(true));
+        let sent: Vec<_> = alice.calls().update_policy.into_iter().map(|(_, change)| change).collect();
+        assert_eq!(sent, changes, "each of the six fields produced one call");
     }
 
     #[tokio::test]
@@ -781,7 +663,7 @@ mod tests {
 
         handle_set_policy(
             tc.ctx.clone(),
-            SetChannelPolicy { fee_base: Some(123), ..empty_set_policy(ChannelTarget::Keyword(TargetKeyword::Any)) },
+            SetChannelPolicy { target: ChannelTarget::Keyword(TargetKeyword::Any), change: PolicyChange::FeeBase(123) },
             CancellationToken::new(),
         )
         .await;
@@ -803,11 +685,11 @@ mod tests {
         handle_set_policy(
             tc.ctx.clone(),
             SetChannelPolicy {
-                fee_base: Some(777),
-                ..empty_set_policy(ChannelTarget::Match(vec![maestro_experiment::ChannelPredicate::Capacity {
+                target: ChannelTarget::Match(vec![maestro_experiment::ChannelPredicate::Capacity {
                     comparison: Comparison::Above,
                     value: 1_000_000,
-                }]))
+                }]),
+                change: PolicyChange::FeeBase(777),
             },
             CancellationToken::new(),
         )
@@ -820,8 +702,7 @@ mod tests {
         );
         let bob_calls = bob.calls();
         assert_eq!(bob_calls.update_policy.len(), 1);
-        assert_eq!(bob_calls.update_policy[0].channel, "d-bc");
-        assert_eq!(bob_calls.update_policy[0].fee_base, Some(777));
+        assert_eq!(bob_calls.update_policy[0], ("d-bc".to_string(), PolicyChange::FeeBase(777)));
     }
 
     #[tokio::test]
@@ -834,7 +715,7 @@ mod tests {
         token.cancel();
         let outcome = handle_set_policy(
             tc.ctx.clone(),
-            SetChannelPolicy { fee_base: Some(1), ..empty_set_policy(ChannelTarget::Identifier("ab".into())) },
+            SetChannelPolicy { target: ChannelTarget::Identifier("ab".into()), change: PolicyChange::FeeBase(1) },
             token,
         )
         .await;
@@ -884,7 +765,7 @@ mod tests {
 
         handle_set_policy(
             tc.ctx.clone(),
-            SetChannelPolicy { fee_base: Some(42), ..empty_set_policy(ChannelTarget::Keyword(TargetKeyword::All)) },
+            SetChannelPolicy { target: ChannelTarget::Keyword(TargetKeyword::All), change: PolicyChange::FeeBase(42) },
             CancellationToken::new(),
         )
         .await;
@@ -908,7 +789,7 @@ mod tests {
 
         handle_set_policy(
             tc.ctx.clone(),
-            SetChannelPolicy { fee_base: Some(7), ..empty_set_policy(ChannelTarget::Keyword(TargetKeyword::All)) },
+            SetChannelPolicy { target: ChannelTarget::Keyword(TargetKeyword::All), change: PolicyChange::FeeBase(7) },
             CancellationToken::new(),
         )
         .await;
@@ -916,7 +797,7 @@ mod tests {
         // alice's backend is gone, so ab is skipped. bc is processed.
         let bob_calls = bob.calls();
         assert_eq!(bob_calls.update_policy.len(), 1);
-        assert_eq!(bob_calls.update_policy[0].channel, "d-bc");
+        assert_eq!(bob_calls.update_policy[0].0, "d-bc");
     }
 
     #[tokio::test]
@@ -930,7 +811,7 @@ mod tests {
         let mut sub = tc.ctx.state.subscribe();
         handle_set_policy(
             tc.ctx.clone(),
-            SetChannelPolicy { fee_base: Some(2_000), ..empty_set_policy(ChannelTarget::Identifier("ab".into())) },
+            SetChannelPolicy { target: ChannelTarget::Identifier("ab".into()), change: PolicyChange::FeeBase(2_000) },
             CancellationToken::new(),
         )
         .await;
@@ -957,7 +838,7 @@ mod tests {
         let mut sub = tc.ctx.state.subscribe();
         handle_set_policy(
             tc.ctx.clone(),
-            SetChannelPolicy { fee_base: Some(2_000), ..empty_set_policy(ChannelTarget::Identifier("ab".into())) },
+            SetChannelPolicy { target: ChannelTarget::Identifier("ab".into()), change: PolicyChange::FeeBase(2_000) },
             CancellationToken::new(),
         )
         .await;

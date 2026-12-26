@@ -5,7 +5,7 @@ pub use alias::{AliasError, AliasMap};
 
 use async_trait::async_trait;
 use futures::stream::BoxStream;
-use maestro_types::{Close, Implementation, Network, NetworkEvent, StopMode};
+use maestro_types::{Close, Implementation, Network, NetworkEvent, PolicyChange, StopMode};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use thiserror::Error;
@@ -132,20 +132,8 @@ pub trait NodeBackend: Send + Sync {
 
     async fn close_channel(&self, channel: &str, kind: Close) -> Result<(), BackendError>;
 
-    /// `Some` fields update atomically in one RPC; `None` leaves the field untouched. Caller must skip the call when
-    /// every field is `None`.
-    // Signature mirrors BOLT 7 `channel_update`: base fee, ppm fee, htlc min/max, cltv delta, enabled.
-    #[allow(clippy::too_many_arguments)]
-    async fn update_policy(
-        &self,
-        channel: &str,
-        fee_base: Option<u32>,
-        fee_per_million: Option<u32>,
-        htlc_minimum: Option<u64>,
-        htlc_maximum: Option<u64>,
-        cltv_expiry_delta: Option<u16>,
-        enabled: Option<bool>,
-    ) -> Result<(), BackendError>;
+    /// Set one policy value on `channel`. A value the backend cannot set is an error.
+    async fn update_policy(&self, channel: &str, change: PolicyChange) -> Result<(), BackendError>;
 
     async fn subscribe_events(&self) -> Result<BoxStream<'static, NetworkEvent>, BackendError>;
 

@@ -54,6 +54,18 @@ pub struct ChannelPolicy {
     pub max_htlc_value_in_flight: u64,
 }
 
+/// One [`ChannelPolicy`] value to set. Variants mirror the BOLT 7 `channel_update` fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyChange {
+    FeeBase(u32),
+    FeePerMillion(u32),
+    HtlcMinimum(u64),
+    HtlcMaximum(u64),
+    CltvExpiryDelta(u16),
+    Enabled(bool),
+}
+
 /// One direction of a BOLT payment channel. See `docs/SPEC.md` §4.4 for the pairing invariant.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Channel {

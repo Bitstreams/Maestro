@@ -279,7 +279,7 @@ run:
           fee_per_million: 50
 ```
 
-The CLN backend rejects `Some` for `cltv_expiry_delta` and `enabled`; LND rejects `enabled`. If your topology has CLN nodes and your policy touches those fields, expect per-channel failures in `maestro.log`; the action returns `Completed` regardless.
+The CLN backend rejects `cltv_expiry_delta` and `enabled`; LND rejects `enabled`. If your topology has CLN nodes and your policy touches those fields, expect per-channel failures in `maestro.log`; the action returns `Completed` regardless.
 
 ---
 

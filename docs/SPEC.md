@@ -132,7 +132,7 @@ struct ChannelPolicy {
 }
 ```
 
-The first six fields are mutable at runtime via `SetChannelPolicy` (§7.10). The last two are immutable after channel open.
+The first six fields are mutable at runtime via `SetChannelPolicy` (§7.10); a `PolicyChange` is one of them with its new value. The last two are immutable after channel open.
 
 ### 4.4 Channel
 
@@ -446,7 +446,7 @@ Rules:
 6. `Distribution` parameters are finite; `std_dev > 0`; `min < max` for `Uniform`.
 7. `Payment`: `source` and `destination` are not `all`; `count` requires `rate`; streaming with no `count` and `Stop::OnCompletion` is forbidden.
 8. `MineBlocks`: exactly one of `count` or `rate` is set.
-9. `SetChannelPolicy`: at least one policy field is `Some`.
+9. `SetChannelPolicy`: exactly one policy field is set.
 
 ---
 
@@ -681,21 +681,16 @@ No predicate-driven close is supported.
 ```rust
 struct SetChannelPolicy {
     target: ChannelTarget,
-    fee_base:          Option<u32>,
-    fee_per_million:   Option<u32>,
-    htlc_minimum:      Option<u64>,
-    htlc_maximum:      Option<u64>,
-    cltv_expiry_delta: Option<u16>,
-    enabled:           Option<bool>,
+    change: PolicyChange,        // YAML: `fee_per_million: 50` beside `target`
 }
 ```
 
 For each resolved channel:
 
-- `source.update_policy(daemon_id, fee_base, fee_per_million, htlc_minimum, htlc_maximum, cltv_expiry_delta, enabled)`.
-- On `Ok`, emit `PolicyChanged { observer: source, channel, policy }`: the channel's policy at target resolution with the action's `Some` fields overlaid. This is the only path by which `Network` learns of a runtime policy change.
+- `source.update_policy(daemon_id, change)`.
+- On `Ok`, emit `PolicyChanged { observer: source, channel, policy }`: the channel's policy at target resolution with the change applied. This is the only path by which `Network` learns of a runtime policy change.
 
-Per-channel failures are logged and emit nothing. Schema rejects requests where every field is `None`.
+Per-channel failures are logged and emit nothing. Schema rejects requests that do not name exactly one field.
 
 The event reports the request the backend accepted, not a gossip observation. It carries the full policy, so overlapping `SetChannelPolicy` tasks on one channel are last-writer-wins in `Network`. Bring-up's initial push (§10.3 step 10) emits none — `Network` is seeded from the topology and already holds those values.
 
@@ -762,16 +757,8 @@ trait NodeBackend: Send + Sync {
     async fn new_invoice(&self, amount: u64)   -> Result<String, BackendError>;
     async fn close_channel(&self, channel: &str, kind: Close) -> Result<(), BackendError>;
 
-    async fn update_policy(
-        &self,
-        channel: &str,
-        fee_base: Option<u32>,
-        fee_per_million: Option<u32>,
-        htlc_minimum: Option<u64>,
-        htlc_maximum: Option<u64>,
-        cltv_expiry_delta: Option<u16>,
-        enabled: Option<bool>,
-    ) -> Result<(), BackendError>;
+    async fn update_policy(&self, channel: &str, change: PolicyChange)
+        -> Result<(), BackendError>;
 
     async fn subscribe_events(&self)
         -> Result<BoxStream<'static, NetworkEvent>, BackendError>;
@@ -786,7 +773,7 @@ trait NodeBackend: Send + Sync {
 Contract:
 
 - `pay_invoice` returns fees paid, in msat. Per-route attribution is not surfaced.
-- `update_policy`: `None` leaves a field untouched; `Some(_)` writes it. `Ok` means every `Some` field was written; a field the daemon cannot write per channel is `BackendError::Remote`, and nothing is written.
+- `update_policy` writes the one field `change` names. `Ok` means it was written; a field the daemon cannot write per channel is `BackendError::Remote`, and nothing is written.
 - `subscribe_events` may emit `BalanceDelta` (incremental) or `BalanceSet` (absolute). At least one `BalanceSet` per channel is emitted on subscription startup so that consumers can establish ground truth without prior delta history.
 - `reconcile` re-emits `BalanceSet` for every channel known to the backend. Called by the engine to recover from broadcast-channel lag (§11.4).
 - `local_channel_balances` returns daemon-keyed pairs; the engine translates through `AliasMap`.
@@ -914,7 +901,7 @@ After all nodes are up:
 8b. **Opens run in per-source rounds — concurrent across sources, serialized within one.** A CLN source is funded as a *single* UTXO (step 6) and opens its channels by chaining change outputs off it: open 1 spends the UTXO and yields change, open 2 spends that change (`minconf 0`), and so on. So a source's opens **must not run concurrently**, or they race for that one UTXO and all but the first fail (`Could not afford … 0 available UTXOs`). Opens are therefore grouped by source: round *r* opens the r-th channel of every source at once — distinct sources, distinct UTXOs, no contention — bounded to `OPEN_CONCURRENCY` in flight, while each source's channels span successive rounds in order, preserving its change-chain. Mine `--confirmation-blocks` and pause briefly every `OPEN_MINE_INTERVAL` opens, counted across rounds. The mine confirms the funding txs and drains them from the mempool: each open spends its source's prior change, so a source's whole run is one unconfirmed chain rooted in the single `sendmany`, and letting too many accumulate unconfirmed bogs down bitcoind and the daemons' funding bookkeeping until an open hangs past the client RPC timeout. The cadence counts **opens, not rounds** — a low-degree topology has only a handful of rounds, so a per-round cadence could fail to fire until most of the graph sat unconfirmed. Counting opens caps the unconfirmed pile at roughly one round regardless of degree distribution, with far fewer mines than a per-batch scheme, so daemons stay synced to the tip. It also keeps every node under LND's funder-side `pendingChansLimit` (`--maxpendingchannels` governs only inbound, per-peer). The deep unconfirmed change-chains this permits are safe because bitcoind runs with raised `-limitancestorcount`/`-limitdescendantcount`. The pause drains the post-mine sync storm — every daemon hits the single bitcoind to process the new blocks (hence its raised `rpcthreads`/`rpcworkqueue` and generous client RPC timeout).
 9. A final mine of `--confirmation-blocks` blocks confirms any rounds opened since the last in-loop mine.
 9b. **Wait for channels to activate.** Poll every node until it reports its channels in the daemon's ready-to-route state (CLN `CHANNELD_NORMAL`, LND open — pending/awaiting-lockin excluded). Bring-up's contract is "network ready", not "funding broadcast": without this gate a follow-on task fires before the open's `channel_ready` handshake completes and fails to route ("not reachable directly"). Each node polls its own control API (not bitcoind), bounded by a deadline and non-fatal — past it, bring-up proceeds with a per-node warning.
-10. For each opened channel, push the initial policy from the topology via `update_policy`, fanned out concurrently (bounded). Fields not supported by the destination backend are silently skipped.
+10. For each opened channel, push the initial policy from the topology via `update_policy`, one call per field, fanned out concurrently across channels (bounded). Fields not supported by the destination backend are silently skipped.
 
 **Readiness.** Each node's probe polls until exit 0 or timeout. If it finds the container has exited (Docker `409`), bring-up fails that node at once instead of polling a dead container, embedding the container's last buffered stdout in the error — so a daemon that crashed on startup reports *why* in the run log, with no volume left behind.
 

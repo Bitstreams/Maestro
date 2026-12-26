@@ -55,7 +55,7 @@ mod tests {
     use async_trait::async_trait;
     use futures::stream::BoxStream;
     use maestro_backend::{BackendError, NodeBackend};
-    use maestro_types::{Close, NetworkEvent, StopMode};
+    use maestro_types::{Close, NetworkEvent, PolicyChange, StopMode};
 
     /// Minimal fake; richer one lives in `crate::test_support`.
     pub(super) struct DummyBackend(pub String);
@@ -89,16 +89,7 @@ mod tests {
         async fn close_channel(&self, _: &str, _: Close) -> Result<(), BackendError> {
             Ok(())
         }
-        async fn update_policy(
-            &self,
-            _: &str,
-            _: Option<u32>,
-            _: Option<u32>,
-            _: Option<u64>,
-            _: Option<u64>,
-            _: Option<u16>,
-            _: Option<bool>,
-        ) -> Result<(), BackendError> {
+        async fn update_policy(&self, _: &str, _: PolicyChange) -> Result<(), BackendError> {
             Ok(())
         }
         async fn subscribe_events(&self) -> Result<BoxStream<'static, NetworkEvent>, BackendError> {

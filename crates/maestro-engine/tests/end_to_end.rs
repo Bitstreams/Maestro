@@ -12,7 +12,7 @@ use maestro_backend::{AliasMap, BackendError, BlockHash, NodeBackend, Settlement
 use maestro_engine::actions::lifecycle::NodeFactory;
 use maestro_engine::backends::DynBackend;
 use maestro_engine::{Engine, EngineConfig, EngineError, StateConfig};
-use maestro_types::{Close, Implementation, Network, NetworkEvent, StopMode};
+use maestro_types::{Close, Implementation, Network, NetworkEvent, PolicyChange, StopMode};
 use tempfile::tempdir;
 
 /// Hands back a no-op backend per provisioned alias. Tests in this file only need bring-up to not blow up — they
@@ -81,16 +81,7 @@ impl NodeBackend for StubBackend {
     async fn close_channel(&self, _: &str, _: Close) -> Result<(), BackendError> {
         Ok(())
     }
-    async fn update_policy(
-        &self,
-        _: &str,
-        _: Option<u32>,
-        _: Option<u32>,
-        _: Option<u64>,
-        _: Option<u64>,
-        _: Option<u16>,
-        _: Option<bool>,
-    ) -> Result<(), BackendError> {
+    async fn update_policy(&self, _: &str, _: PolicyChange) -> Result<(), BackendError> {
         Ok(())
     }
     async fn subscribe_events(&self) -> Result<BoxStream<'static, NetworkEvent>, BackendError> {
