@@ -431,29 +431,24 @@ where
         while pending.next().await.is_some() {}
     }
 
-    // Per-channel policy, concurrent. Skip CLN-incompatible fields (cltv/enabled) for CLN sources — otherwise
-    // `setchannel` returns Remote.
+    // Per-channel policy, concurrent.
     let policy_total = topology.channels.len();
     info!(channels = policy_total, "applying channel policies");
     let mut pushes = stream::iter(topology.channels.iter().filter_map(|(channel_alias, ch)| {
         let backend = backends.get(&ch.source)?;
         let daemon_identifier = aliases.channel_identifier_of(channel_alias)?;
-        let is_cln = matches!(
-            topology.nodes.get(&ch.source).map(|n| n.implementation),
-            Some(maestro_types::Implementation::Cln)
-        );
         let policy = ch.policy.clone();
         let channel_alias = channel_alias.clone();
         Some(async move {
             let changes = [
-                Some(PolicyChange::FeeBase(policy.fee_base)),
-                Some(PolicyChange::FeePerMillion(policy.fee_per_million)),
-                Some(PolicyChange::HtlcMinimum(policy.htlc_minimum)),
-                Some(PolicyChange::HtlcMaximum(policy.htlc_maximum)),
-                (!is_cln).then_some(PolicyChange::CltvExpiryDelta(policy.cltv_expiry_delta)),
-                // no backend writes `enabled`
+                PolicyChange::FeeBase(policy.fee_base),
+                PolicyChange::FeePerMillion(policy.fee_per_million),
+                PolicyChange::HtlcMinimum(policy.htlc_minimum),
+                PolicyChange::HtlcMaximum(policy.htlc_maximum),
+                PolicyChange::CltvExpiryDelta(policy.cltv_expiry_delta),
+                PolicyChange::Enabled(policy.enabled),
             ];
-            for change in changes.into_iter().flatten() {
+            for change in changes {
                 if let Err(e) = backend.update_policy(&daemon_identifier, change).await {
                     warn!(error = %e, channel = %channel_alias, "initial policy push warning");
                 }
