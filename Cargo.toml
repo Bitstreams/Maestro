@@ -20,9 +20,9 @@ rust-version = "1.95"
 
 [workspace.dependencies]
 # serialization
-serde         = { version = "=1.0.210", features = ["derive"] }
+serde         = { version = "=1.0.220", features = ["derive"] }
 serde_yaml    = "=0.9.34"
-serde_json    = "=1.0.128"
+serde_json    = "=1.0.157"
 
 # error handling
 thiserror     = "=1.0.69"
@@ -49,14 +49,14 @@ futures       = "=0.3.31"
 futures-util  = "=0.3.31"
 
 # observability
-tracing       = "=0.1.40"
-tracing-subscriber = { version = "=0.3.18", features = ["env-filter", "fmt"] }
+tracing       = "=0.1.41"
+tracing-subscriber = { version = "=0.3.20", features = ["env-filter", "fmt"] }
 
 # misc
 chrono        = { version = "=0.4.38", default-features = false, features = ["clock", "std"] }
 indexmap      = "=2.6.0"
-bytes         = "=1.7.2"
-url           = "=2.5.2"
+bytes         = "=1.11.1"
+url           = "=2.5.9"
 tempfile      = "=3.13.0"
 clap          = { version = "=4.5.20", features = ["derive"] }
 nix           = { version = "=0.29.0", features = ["resource", "user"] }
@@ -64,7 +64,7 @@ hex           = "=0.4.3"
 
 # compression / archiving
 flate2        = "=1.0.34"
-tar           = "=0.4.43"
+tar           = "=0.4.45"
 
 # containers
 bollard       = "=0.17.1"
