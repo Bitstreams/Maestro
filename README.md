@@ -1,5 +1,12 @@
 # Maestro
 
+<p align="center">
+  <a href="https://github.com/Bitstreams/Maestro/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Bitstreams/Maestro/ci.yml?branch=main&label=CI&logo=githubactions&logoColor=white&style=flat-square" alt="CI"></a>
+  <a href="https://github.com/Bitstreams/Maestro/actions/workflows/audit.yml"><img src="https://img.shields.io/github/actions/workflow/status/Bitstreams/Maestro/audit.yml?label=audit&logo=rust&style=flat-square" alt="Audit"></a>
+  <a href="https://github.com/Bitstreams/Maestro/releases/latest"><img src="https://img.shields.io/github/v/release/Bitstreams/Maestro?logo=semver&logoColor=white&style=flat-square" alt="Release"></a>
+  <img src="https://img.shields.io/github/license/Bitstreams/Maestro?logo=opensourceinitiative&logoColor=white&style=flat-square" alt="License">
+</p>
+
 Lightning Network experiment orchestrator. Spins up containerized CLN and LND nodes against a regtest bitcoind, drives them through a YAML-defined sequence of actions, and writes a structured event log for offline analysis.
 
 Built for payment-channel-network research at small-to-mid scale. Verified with a 1700-node 6000-channel topology. 
