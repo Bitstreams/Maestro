@@ -21,6 +21,7 @@ Built for payment-channel-network research at small-to-mid scale. Verified with 
 | `maestro-bitcoind`  | `SettlementBackend` over Bitcoin Core JSON-RPC. |
 | `maestro-cln`       | `NodeBackend` for Core Lightning, over CLNRest (HTTP + Socket.IO). |
 | `maestro-lnd`       | `NodeBackend` for LND, over REST/TLS + macaroon. |
+| `maestro-ldk`       | `NodeBackend` for LDK, over LDK Server's gRPC API (HTTP/2 + TLS + macaroon). |
 | `maestro-graph`     | GraphML → `Network` loader. Each Lightning channel is encoded as a pair of directed edges; both must be present, agree on capacity, and have balances summing to it. |
 | `maestro-experiment`| YAML schema + parser + validation. Entry: `Experiment::from_file`. |
 | `maestro-engine`    | Orchestration: state task, scheduler, action dispatch, alias map, container lifecycle, event log. The orchestration library the `maestro` binary drives. |

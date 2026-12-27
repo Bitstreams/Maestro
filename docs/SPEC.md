@@ -66,7 +66,7 @@ The version identifies the exact build, so any run traces back to its source rev
 
 ## 3. Architecture
 
-Ten crates, acyclic.
+Eleven crates, acyclic.
 
 | Crate | Depends on |
 |---|---|
@@ -78,6 +78,7 @@ Ten crates, acyclic.
 | `maestro-bitcoind` | `maestro-types`, `maestro-backend`, `maestro-container` |
 | `maestro-cln` | `maestro-types`, `maestro-backend`, `maestro-container` |
 | `maestro-lnd` | `maestro-types`, `maestro-backend`, `maestro-container` |
+| `maestro-ldk` | `maestro-types`, `maestro-backend` |
 | `maestro-engine` | all above |
 | `maestro` (CLI binary) | `maestro-engine`, `maestro-backend`, `maestro-container`, `maestro-experiment`, `maestro-graph`, `maestro-types` |
 
@@ -897,7 +898,7 @@ After all nodes are up:
 
 6. Fund every source node in **one settlement transaction** (`sendmany`, one output per source address), then mine 6 blocks to confirm. A single tx keeps the funding I/O to one tx + a handful of blocks rather than the O(sources) blocks (one mined per transfer) it used to cost — which dominated the bring-up bitcoind storm. All sources' wallets are then polled **concurrently** under a single settle deadline (default 180 s) — sequential per-node polling let early-checked nodes time out before syncing and proceed underfunded, which then underflowed at channel-open. Timeout is non-fatal, but a source still below target will likely fail to open its channels (logged as `sources below funding target after settle`).
 7. Connect peers, deduped by sorted alias pair, fanned out concurrently (bounded) — peer connects are quick control-API calls with no chain dependency, so they parallelize cleanly.
-8. For each Lightning channel (selected by canonical side, where `source < destination`), call `source.open_channel(destination_pubkey, capacity, push)`, where `push = capacity − funder_balance` realizes the topology's balance split. The opener must retain its channel reserve (~1% of capacity) + the commitment fee, so the topology's canonical-source balance must be at least that (≈ 1% + ~30 000 sat) or the open is rejected — a near-empty funder state only arises post-open via routing, not at open, so generators must floor it (see §6). Bind both directional aliases to the returned daemon identifier. Emit synthetic `ChannelOpened` events for both directions. `open_channel` retries transient failures to a deadline before giving up: the funder's wallet not yet synced to the chain tip, or — under the load of many concurrent opens — a funding handshake that goes stale so the fundee's reservation lapses, which the fundee reports as `funding failed due to internal error`. A fresh attempt re-establishes the reservation.
+8. For each Lightning channel (selected by canonical side, where `source < destination`), call `source.open_channel(destination_pubkey, capacity, push)`, where `push = capacity − funder_balance` realizes the topology's balance split. The opener must retain its channel reserve (~1% of capacity) + the commitment fee, so the topology's canonical-source balance must be at least that (≈ 1% + ~30 000 sat) or the open is rejected — a near-empty funder state only arises post-open via routing, not at open, so generators must floor it (see §6). Bind both directional aliases to the returned daemon identifier. Emit synthetic `ChannelOpened` events for both directions. `open_channel` retries transient failures to a deadline before giving up: the funder's wallet not yet synced to the chain tip, an LDK funder's wallet not yet counting the change of its previous open as spendable, or — under the load of many concurrent opens — a funding handshake that goes stale so the fundee's reservation lapses, which the fundee reports as `funding failed due to internal error`. A fresh attempt re-establishes the reservation.
 8b. **Opens run in per-source rounds — concurrent across sources, serialized within one.** A CLN source is funded as a *single* UTXO (step 6) and opens its channels by chaining change outputs off it: open 1 spends the UTXO and yields change, open 2 spends that change (`minconf 0`), and so on. So a source's opens **must not run concurrently**, or they race for that one UTXO and all but the first fail (`Could not afford … 0 available UTXOs`). Opens are therefore grouped by source: round *r* opens the r-th channel of every source at once — distinct sources, distinct UTXOs, no contention — bounded to `OPEN_CONCURRENCY` in flight, while each source's channels span successive rounds in order, preserving its change-chain. Mine `--confirmation-blocks` and pause briefly every `OPEN_MINE_INTERVAL` opens, counted across rounds. The mine confirms the funding txs and drains them from the mempool: each open spends its source's prior change, so a source's whole run is one unconfirmed chain rooted in the single `sendmany`, and letting too many accumulate unconfirmed bogs down bitcoind and the daemons' funding bookkeeping until an open hangs past the client RPC timeout. The cadence counts **opens, not rounds** — a low-degree topology has only a handful of rounds, so a per-round cadence could fail to fire until most of the graph sat unconfirmed. Counting opens caps the unconfirmed pile at roughly one round regardless of degree distribution, with far fewer mines than a per-batch scheme, so daemons stay synced to the tip. It also keeps every node under LND's funder-side `pendingChansLimit` (`--maxpendingchannels` governs only inbound, per-peer). The deep unconfirmed change-chains this permits are safe because bitcoind runs with raised `-limitancestorcount`/`-limitdescendantcount`. The pause drains the post-mine sync storm — every daemon hits the single bitcoind to process the new blocks (hence its raised `rpcthreads`/`rpcworkqueue` and generous client RPC timeout).
 9. A final mine of `--confirmation-blocks` blocks confirms any rounds opened since the last in-loop mine.
 9b. **Wait for channels to activate.** Poll every node until it reports its channels in the daemon's ready-to-route state (CLN `CHANNELD_NORMAL`, LND open — pending/awaiting-lockin excluded). Bring-up's contract is "network ready", not "funding broadcast": without this gate a follow-on task fires before the open's `channel_ready` handshake completes and fails to route ("not reachable directly"). Each node polls its own control API (not bitcoind), bounded by a deadline and non-fatal — past it, bring-up proceeds with a per-node warning.
@@ -1071,7 +1072,7 @@ BFS uses an undirected adjacency built from `Network.channels` including `closed
 
 The following are deliberately excluded.
 
-**Backends.** LDK, Eclair, Electrum. Two implementations keeps the trait honest; more changes nothing useful.
+**Backends.** Eclair, Electrum.
 
 **Schema.** Mid-experiment topology evolution from GraphML-embedded events. Cross-axis predicate targeting. A `sample` target variant. `_msat` field suffixes. String-keyed attribute maps outside `metadata`. Per-direction `Direction` qualifiers in predicates.
 

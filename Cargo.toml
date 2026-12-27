@@ -9,6 +9,7 @@ members = [
     "crates/maestro-bitcoind",
     "crates/maestro-cln",
     "crates/maestro-lnd",
+    "crates/maestro-ldk",
     "crates/maestro-engine",
     "crates/maestro",
 ]
@@ -37,6 +38,8 @@ blake3        = "=1.5.4"
 rand          = "=0.8.5"
 rand_chacha   = "=0.3.1"
 rand_distr    = "=0.4.3"
+sha2          = "=0.10.9"
+hmac          = "=0.12.1"
 
 # graph
 petgraph      = "=0.6.5"
@@ -61,6 +64,8 @@ tempfile      = "=3.13.0"
 clap          = { version = "=4.5.20", features = ["derive"] }
 nix           = { version = "=0.29.0", features = ["resource", "user"] }
 hex           = "=0.4.3"
+percent-encoding = "=2.3.2"
+prost         = "=0.14.6"
 
 # compression / archiving
 flate2        = "=1.0.34"
@@ -88,4 +93,5 @@ maestro-container  = { path = "crates/maestro-container" }
 maestro-bitcoind   = { path = "crates/maestro-bitcoind" }
 maestro-cln        = { path = "crates/maestro-cln" }
 maestro-lnd        = { path = "crates/maestro-lnd" }
+maestro-ldk        = { path = "crates/maestro-ldk" }
 maestro-engine     = { path = "crates/maestro-engine" }

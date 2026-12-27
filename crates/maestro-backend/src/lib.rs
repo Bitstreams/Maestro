@@ -1,4 +1,4 @@
-//! Backend traits. Implementations live in `maestro-bitcoind`, `maestro-cln`, `maestro-lnd`.
+//! Backend traits. Implementations live in `maestro-bitcoind`, `maestro-cln`, `maestro-lnd`, `maestro-ldk`.
 
 mod alias;
 pub use alias::{AliasError, AliasMap};
