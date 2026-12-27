@@ -886,7 +886,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "maestro"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "chrono",
  "clap",
@@ -909,7 +909,7 @@ dependencies = [
 
 [[package]]
 name = "maestro-backend"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -921,7 +921,7 @@ dependencies = [
 
 [[package]]
 name = "maestro-bitcoind"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -939,7 +939,7 @@ dependencies = [
 
 [[package]]
 name = "maestro-cln"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -958,7 +958,7 @@ dependencies = [
 
 [[package]]
 name = "maestro-container"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "async-trait",
  "bollard",
@@ -971,7 +971,7 @@ dependencies = [
 
 [[package]]
 name = "maestro-engine"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1001,7 +1001,7 @@ dependencies = [
 
 [[package]]
 name = "maestro-experiment"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "blake3",
  "humantime",
@@ -1017,7 +1017,7 @@ dependencies = [
 
 [[package]]
 name = "maestro-graph"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "maestro-types",
  "roxmltree",
@@ -1027,7 +1027,7 @@ dependencies = [
 
 [[package]]
 name = "maestro-lnd"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1046,7 +1046,7 @@ dependencies = [
 
 [[package]]
 name = "maestro-types"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "serde",
  "serde_json",
