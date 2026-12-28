@@ -11,10 +11,13 @@ async-trait      = { workspace = true }
 futures          = { workspace = true }
 hex              = { workspace = true }
 hmac             = { workspace = true }
+lightning        = { workspace = true }
 percent-encoding = { workspace = true }
 prost            = { workspace = true }
 # LDK Server speaks gRPC, which needs HTTP/2.
 reqwest          = { workspace = true, features = ["http2"] }
+serde            = { workspace = true }
+serde_json       = { workspace = true }
 sha2             = { workspace = true }
 thiserror        = { workspace = true }
 tokio            = { workspace = true }

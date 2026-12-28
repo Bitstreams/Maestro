@@ -84,6 +84,9 @@ reqwest       = { version = "=0.12.8", default-features = false, features = ["js
 # websockets (used by maestro-cln for clnrest socket.io transport)
 tokio-tungstenite = { version = "=0.24.0", default-features = false, features = ["connect"] }
 
+# rust-lightning (used by maestro-ldk to evaluate LDK's scorer; the version LDK Server locks)
+lightning     = "=0.3.0-rc5"
+
 # workspace internal
 maestro-types      = { path = "crates/maestro-types" }
 maestro-experiment = { path = "crates/maestro-experiment" }

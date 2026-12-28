@@ -235,3 +235,46 @@ pub struct ChannelStateChangeReason {
     #[prost(string, tag = "2")]
     pub message: String,
 }
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ExportPathfindingScoresResponse {
+    /// rust-lightning's serialized `ChannelLiquidities`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub scores: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct GraphListChannelsResponse {
+    #[prost(uint64, repeated, tag = "1")]
+    pub short_channel_identifiers: Vec<u64>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct GraphGetChannelRequest {
+    #[prost(uint64, tag = "1")]
+    pub short_channel_identifier: u64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct GraphGetChannelResponse {
+    #[prost(message, optional, tag = "1")]
+    pub channel: Option<GraphChannel>,
+}
+
+/// A channel of the node's network graph.
+#[derive(Clone, PartialEq, Message)]
+pub struct GraphChannel {
+    /// Pubkey hex.
+    #[prost(string, tag = "1")]
+    pub node_one: String,
+    #[prost(string, tag = "2")]
+    pub node_two: String,
+    /// `None` when the node has not looked the funding output up on chain.
+    #[prost(uint64, optional, tag = "3")]
+    pub capacity_sats: Option<u64>,
+    /// A direction is `None` until its `channel_update` has arrived.
+    #[prost(message, optional, tag = "4")]
+    pub one_to_two: Option<()>,
+    #[prost(message, optional, tag = "5")]
+    pub two_to_one: Option<()>,
+}

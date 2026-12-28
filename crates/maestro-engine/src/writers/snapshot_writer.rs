@@ -83,7 +83,7 @@ impl SnapshotWriter {
         Ok(Self { dir: output_dir.to_path_buf(), t0, pending: Mutex::new(Vec::new()) })
     }
 
-    /// Write `<task>/topology.json` + `<task>/state/<observer>.{lnd,cln}state` and record the dir for the
+    /// Write `<task>/topology.json` + `<task>/state/<observer>.{lnd,cln,ldk}state` and record the dir for the
     /// post-teardown belief pass, which packs it into `<task>.tar.gzip`. Returns that archive name — the
     /// `GraphSnapshot` pointer. See SPEC §12.2.
     pub async fn write_capture(

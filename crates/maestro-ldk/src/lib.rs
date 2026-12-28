@@ -2,16 +2,16 @@
 //!
 //! Spec divergence: `update_policy` covers `fee_base/fee_per_million/cltv_expiry_delta` only. `htlc_minimum`,
 //! `htlc_maximum` and `enabled` have no LDK Server call and produce `BackendError::Remote` rather than a silent drop.
-//! `snapshot_state` is not implemented.
 
 mod events;
 mod grpc;
 mod proto;
+mod snapshot;
 
 use async_trait::async_trait;
 use futures::stream::{BoxStream, StreamExt};
-use maestro_backend::{BackendError, NodeBackend};
-use maestro_types::{Close, NetworkEvent, PolicyChange, StopMode};
+use maestro_backend::{AliasMap, BackendError, NodeBackend, RawBeliefState};
+use maestro_types::{Close, Implementation, Network, NetworkEvent, PolicyChange, StopMode};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::OnceCell;
@@ -23,6 +23,7 @@ use proto::{
     GetNodeInfoResponse, ListPeersResponse, OnchainReceiveResponse, OpenChannelRequest, OpenChannelResponse,
     UpdateChannelConfigRequest,
 };
+pub use snapshot::{LdkEdge, LdkState, beliefs_from_state, snapshot_state};
 
 #[derive(Debug, Clone)]
 pub struct LdkConfig {
@@ -316,6 +317,13 @@ impl NodeBackend for Ldk {
             .filter(|channel| channel.is_channel_ready)
             .map(|channel| (channel.channel_identifier.clone(), events::balance(channel)))
             .collect())
+    }
+
+    async fn snapshot_state(&self, network: &Network, aliases: &AliasMap) -> Result<RawBeliefState, BackendError> {
+        let state = snapshot::snapshot_state(&self.grpc, network, aliases).await?;
+        let json =
+            serde_json::to_string(&state).map_err(|e| BackendError::Remote(format!("serialize ldkstate: {e}")))?;
+        Ok(RawBeliefState { implementation: Implementation::Ldk, json })
     }
 }
 

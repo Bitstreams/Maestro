@@ -196,7 +196,7 @@ Each `snapshot` action captures into a `<task>/` directory next to `events.jsonl
 <task>/
   topology.json             # ground truth: { task, timestamp, topology: Network }
   state/
-    <observer>.{lnd,cln}state  # raw daemon model, alias-keyed — the compact generator of the curves
+    <observer>.{lnd,cln,ldk}state  # raw daemon model, alias-keyed — the compact generator of the curves
   beliefs/
     <observer>.json         # per-observer curves: { task, timestamp, observer, beliefs: { <channel>: [{amount,probability}, ...] } }
   brier_scores.jsonl        # one { observer, brier: { <channel>: { brier, distance, kind } } } per line
@@ -210,6 +210,7 @@ Each `(amount, probability)` pair comes from the observer's daemon-side model:
 
 - **CLN**: askrene's `(floor, ceiling)` bounds via `P = clamp((ceiling − amount) / (ceiling − floor), 0, 1)`.
 - **LND**: Mission Control history through a local port of LND's bimodal estimator — source vendored at [`probability_bimodal.go`](crates/maestro-lnd/vendor/probability_bimodal.go) (tag `v0.20.1-beta`). Scale and decay-time are fetched once per snapshot via `GetMissionControlConfig` (defaults if the estimator is configured as apriori).
+- **LDK**: the scorer LDK Server exports, evaluated over the channels of the observer's graph by rust-lightning's own scorer — the `lightning` crate at the version LDK Server locks. The value is `historical_estimated_payment_success_probability` with LDK's default parameters: from the channel's liquidity history, or from its live liquidity bounds where it has none.
 
 Sweep is linear-uniform: 100 samples evenly spaced across `(0, capacity)`, i.e. `a_k = (k+1)·capacity / 101` for `k = 0..99`. Endpoints are structurally saturated (`P = 1` at 0, `P = 0` at `capacity`) so sampling them would be free wins.
 

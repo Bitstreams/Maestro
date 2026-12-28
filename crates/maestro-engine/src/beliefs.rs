@@ -105,8 +105,8 @@ async fn compute_dir(dir: &Path, writer: &SnapshotWriter) -> std::io::Result<()>
     Ok(())
 }
 
-/// Deserialize one `.{lnd,cln}state` and expand it to curves via the backend's own port. `None` on a bad parse or
-/// unknown extension (logged).
+/// Deserialize one `.{lnd,cln,ldk}state` and expand it to curves via the backend's own `beliefs_from_state`. `None` on
+/// a bad parse or unknown extension (logged).
 fn expand(ext: &str, json: &str, observer: &str) -> Option<ChannelBeliefs> {
     match ext {
         "lndstate" => match serde_json::from_str::<maestro_lnd::LndState>(json) {
@@ -120,6 +120,13 @@ fn expand(ext: &str, json: &str, observer: &str) -> Option<ChannelBeliefs> {
             Ok(s) => Some(maestro_cln::beliefs_from_state(&s)),
             Err(e) => {
                 warn!(error = %e, observer, "snapshot: parse clnstate failed; skipping");
+                None
+            }
+        },
+        "ldkstate" => match serde_json::from_str::<maestro_ldk::LdkState>(json) {
+            Ok(s) => Some(maestro_ldk::beliefs_from_state(&s)),
+            Err(e) => {
+                warn!(error = %e, observer, "snapshot: parse ldkstate failed; skipping");
                 None
             }
         },

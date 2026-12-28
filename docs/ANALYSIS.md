@@ -157,13 +157,13 @@ For each `snapshot` action, a gzipped tarball `<output-dir>/<task>.tar.gzip` tha
 <task>/
 ├── topology.json                   # ground truth at capture time
 ├── state/
-│   └── <observer>.{lnd,cln}state   # raw learned model per observer, alias-keyed (the compact generator)
+│   └── <observer>.{lnd,cln,ldk}state  # raw learned model per observer, alias-keyed (the compact generator)
 ├── beliefs/
 │   └── <observer>.json             # per-observer belief curves (the large half)
 └── brier_scores.jsonl              # one {observer, brier} object per line (the small half)
 ```
 
-`topology.json` and `state/` are written live at capture (instant, no per-edge compute). `beliefs/` and `brier_scores.jsonl` are filled **after teardown** — the engine expands each `.{lnd,cln}state` into curves and Brier-scores it then, streaming one observer at a time so memory stays bounded (SPEC §12.2). Once they're written, the whole `<task>/` directory is packed into `<task>.tar.gzip` and the directory is removed. `topology.json` and the per-observer `beliefs/` files carry `task` and `timestamp` headers from the same `Instant`; `brier_scores.jsonl` lines omit them (shared, in `topology.json`).
+`topology.json` and `state/` are written live at capture (instant, no per-edge compute). `beliefs/` and `brier_scores.jsonl` are filled **after teardown** — the engine expands each `.{lnd,cln,ldk}state` into curves and Brier-scores it then, streaming one observer at a time so memory stays bounded (SPEC §12.2). Once they're written, the whole `<task>/` directory is packed into `<task>.tar.gzip` and the directory is removed. `topology.json` and the per-observer `beliefs/` files carry `task` and `timestamp` headers from the same `Instant`; `brier_scores.jsonl` lines omit them (shared, in `topology.json`).
 
 That post-teardown pass runs once, after the whole experiment — so a crash at any point leaves every snapshot captured so far as a bare `<task>/` directory (no `<task>.tar.gzip` beside it); recover those offline with `maestro reprise` (see §3.7).
 
@@ -189,7 +189,7 @@ with tarfile.open(f"{task}.tar.gzip") as t:
 brier = brier_by_observer[observer]
 ```
 
-The raw `.{lnd,cln}state` files are retained inside the archive and keyed by topology channel alias, so after unpacking the curves can be re-derived offline with the same ports (`maestro_lnd::beliefs_from_state` / `maestro_cln::beliefs_from_state`) and joined straight to `topology.json` — no alias map, no re-running the fleet. `state/` is the irreducible capture; `beliefs/` and `brier_scores.jsonl` are derived.
+The raw `.{lnd,cln,ldk}state` files are retained inside the archive and keyed by topology channel alias, so after unpacking the curves can be re-derived offline with the same functions (`maestro_lnd::beliefs_from_state` / `maestro_cln::beliefs_from_state` / `maestro_ldk::beliefs_from_state`) and joined straight to `topology.json` — no alias map, no re-running the fleet. `state/` is the irreducible capture; `beliefs/` and `brier_scores.jsonl` are derived.
 
 ### 3.1 topology.json
 
@@ -228,7 +228,7 @@ One file per observer — the belief curves, the large half of the snapshot (kep
 }
 ```
 
-`beliefs`: 100 amounts per channel on the shared linear sweep (SPEC §13.1); endpoints (`0`, `capacity`) are excluded as structurally saturated. CLN curves come from askrene's per-direction `(floor, ceiling)` bounds, LND from the bimodal estimator over Mission Control history — both on the same grid, so cross-implementation comparison is by sample index.
+`beliefs`: 100 amounts per channel on the shared linear sweep (SPEC §13.1); endpoints (`0`, `capacity`) are excluded as structurally saturated. CLN curves come from askrene's per-direction `(floor, ceiling)` bounds, LND from the bimodal estimator over Mission Control history, LDK from rust-lightning's scorer over the scores LDK Server exports — all on the same grid, so cross-implementation comparison is by sample index.
 
 ### 3.3 brier_scores.jsonl
 
