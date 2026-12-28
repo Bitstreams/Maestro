@@ -13,6 +13,7 @@ maestro-container   = { workspace = true }
 maestro-bitcoind    = { workspace = true }
 maestro-cln         = { workspace = true }
 maestro-lnd         = { workspace = true }
+maestro-ldk         = { workspace = true }
 async-trait         = { workspace = true }
 futures             = { workspace = true }
 rand                = { workspace = true }

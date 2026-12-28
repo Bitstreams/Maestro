@@ -1169,6 +1169,7 @@ dependencies = [
  "maestro-container",
  "maestro-experiment",
  "maestro-graph",
+ "maestro-ldk",
  "maestro-lnd",
  "maestro-types",
  "nix",

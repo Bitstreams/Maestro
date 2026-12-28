@@ -256,7 +256,7 @@ run:
           target: all
 ```
 
-`stop_node mode: crash` is the only outage primitive — `graceful` is a clean RPC shutdown, indistinguishable to peers from a normal disconnect after a short grace period. Use `crash` for studying outage detection / recovery.
+`stop_node mode: crash` is the only outage primitive — `graceful` is a clean shutdown, indistinguishable to peers from a normal disconnect after a short grace period. Use `crash` for studying outage detection / recovery.
 
 `target` predicates run against the engine's cached `Network` at the moment the action fires; a node's `degree` reflects its bring-up topology unless prior tasks have modified it.
 
@@ -279,7 +279,7 @@ run:
           fee_per_million: 50
 ```
 
-The CLN backend rejects `cltv_expiry_delta` and `enabled`; LND rejects `enabled`. If your topology has CLN nodes and your policy touches those fields, expect per-channel failures in `maestro.log`; the action returns `Completed` regardless.
+The CLN backend rejects `cltv_expiry_delta` and `enabled`; LND rejects `enabled`; LDK rejects `htlc_minimum`, `htlc_maximum` and `enabled`. If your topology has such nodes and your policy touches those fields, expect per-channel failures in `maestro.log`; the action returns `Completed` regardless.
 
 ---
 

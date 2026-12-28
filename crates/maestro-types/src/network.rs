@@ -8,6 +8,7 @@ use crate::event::NetworkEvent;
 pub enum Implementation {
     Cln,
     Lnd,
+    Ldk,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]

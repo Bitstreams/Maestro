@@ -239,10 +239,11 @@ fn parse_node(elem: &roxmltree::Node, keys: &HashMap<String, KeyDecl>) -> Result
     let implementation = match data.remove("implementation").as_deref() {
         Some("cln") => Implementation::Cln,
         Some("lnd") => Implementation::Lnd,
+        Some("ldk") => Implementation::Ldk,
         Some(other) => {
             return Err(LoadError::Attribute {
                 entity: format!("node `{identifier}`"),
-                detail: format!("unknown implementation `{other}`; expected `cln` or `lnd`"),
+                detail: format!("unknown implementation `{other}`; expected `cln`, `lnd` or `ldk`"),
             });
         }
         None => {

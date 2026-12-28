@@ -95,7 +95,7 @@ Defined in `maestro-types`. No I/O. No async.
 ### 4.1 Closed enums
 
 ```rust
-enum Implementation { Cln, Lnd }
+enum Implementation { Cln, Lnd, Ldk }
 enum Close          { Cooperative, Unilateral }   // default Cooperative
 enum StopMode       { Graceful, Crash }           // default Graceful
 ```
@@ -461,7 +461,7 @@ maestro_graph::load_file(path) -> Result<Network, LoadError>
 
 ### 6.1 Required attributes
 
-- Node: `implementation` ∈ `{cln, lnd}`.
+- Node: `implementation` ∈ `{cln, lnd, ldk}`.
 - Edge: `capacity` (`u64`).
 
 ### 6.2 Optional attributes and defaults
@@ -859,6 +859,7 @@ maestro conduct <path>
         [--bitcoind-image <ref>]
         [--cln-image <ref>]
         [--lnd-image <ref>]
+        [--ldk-image <ref>]
         [--dry-run]
 
 maestro reprise <run-dir>                  # finish a crashed run's snapshots (§12.2)
@@ -901,12 +902,12 @@ After all nodes are up:
 8. For each Lightning channel (selected by canonical side, where `source < destination`), call `source.open_channel(destination_pubkey, capacity, push)`, where `push = capacity − funder_balance` realizes the topology's balance split. The opener must retain its channel reserve (~1% of capacity) + the commitment fee, so the topology's canonical-source balance must be at least that (≈ 1% + ~30 000 sat) or the open is rejected — a near-empty funder state only arises post-open via routing, not at open, so generators must floor it (see §6). Bind both directional aliases to the returned daemon identifier. Emit synthetic `ChannelOpened` events for both directions. `open_channel` retries transient failures to a deadline before giving up: the funder's wallet not yet synced to the chain tip, an LDK funder's wallet not yet counting the change of its previous open as spendable, or — under the load of many concurrent opens — a funding handshake that goes stale so the fundee's reservation lapses, which the fundee reports as `funding failed due to internal error`. A fresh attempt re-establishes the reservation.
 8b. **Opens run in per-source rounds — concurrent across sources, serialized within one.** A CLN source is funded as a *single* UTXO (step 6) and opens its channels by chaining change outputs off it: open 1 spends the UTXO and yields change, open 2 spends that change (`minconf 0`), and so on. So a source's opens **must not run concurrently**, or they race for that one UTXO and all but the first fail (`Could not afford … 0 available UTXOs`). Opens are therefore grouped by source: round *r* opens the r-th channel of every source at once — distinct sources, distinct UTXOs, no contention — bounded to `OPEN_CONCURRENCY` in flight, while each source's channels span successive rounds in order, preserving its change-chain. Mine `--confirmation-blocks` and pause briefly every `OPEN_MINE_INTERVAL` opens, counted across rounds. The mine confirms the funding txs and drains them from the mempool: each open spends its source's prior change, so a source's whole run is one unconfirmed chain rooted in the single `sendmany`, and letting too many accumulate unconfirmed bogs down bitcoind and the daemons' funding bookkeeping until an open hangs past the client RPC timeout. The cadence counts **opens, not rounds** — a low-degree topology has only a handful of rounds, so a per-round cadence could fail to fire until most of the graph sat unconfirmed. Counting opens caps the unconfirmed pile at roughly one round regardless of degree distribution, with far fewer mines than a per-batch scheme, so daemons stay synced to the tip. It also keeps every node under LND's funder-side `pendingChansLimit` (`--maxpendingchannels` governs only inbound, per-peer). The deep unconfirmed change-chains this permits are safe because bitcoind runs with raised `-limitancestorcount`/`-limitdescendantcount`. The pause drains the post-mine sync storm — every daemon hits the single bitcoind to process the new blocks (hence its raised `rpcthreads`/`rpcworkqueue` and generous client RPC timeout).
 9. A final mine of `--confirmation-blocks` blocks confirms any rounds opened since the last in-loop mine.
-9b. **Wait for channels to activate.** Poll every node until it reports its channels in the daemon's ready-to-route state (CLN `CHANNELD_NORMAL`, LND open — pending/awaiting-lockin excluded). Bring-up's contract is "network ready", not "funding broadcast": without this gate a follow-on task fires before the open's `channel_ready` handshake completes and fails to route ("not reachable directly"). Each node polls its own control API (not bitcoind), bounded by a deadline and non-fatal — past it, bring-up proceeds with a per-node warning.
+9b. **Wait for channels to activate.** Poll every node until it reports its channels in the daemon's ready-to-route state (CLN `CHANNELD_NORMAL`, LND open, LDK `is_channel_ready` — pending/awaiting-lockin excluded). Bring-up's contract is "network ready", not "funding broadcast": without this gate a follow-on task fires before the open's `channel_ready` handshake completes and fails to route ("not reachable directly"). Each node polls its own control API (not bitcoind), bounded by a deadline and non-fatal — past it, bring-up proceeds with a per-node warning.
 10. For each opened channel, push the initial policy from the topology via `update_policy`, one call per field, fanned out concurrently across channels (bounded). A field the backend cannot set fails its call; bring-up logs a warning and continues.
 
 **Readiness.** Each node's probe polls until exit 0 or timeout. If it finds the container has exited (Docker `409`), bring-up fails that node at once instead of polling a dead container, embedding the container's last buffered stdout in the error — so a daemon that crashed on startup reports *why* in the run log, with no volume left behind.
 
-**Provisioning: storage, config & auth.** A node's container takes its whole configuration as command-line flags and keeps all on-disk state in the **anonymous Docker volume** declared by each daemon image (`/root/.lightning`, `/root/.lnd`) — never a host bind mount, so no node data lands on a host path outside Docker's own data root (which, at scale, the operator backs with `tmpfs` — see [DEPLOYMENT.md](DEPLOYMENT.md)). The volume rides with the container across `StopNode`/`StartNode` and is reclaimed by `docker rm -v` at `decommission`. CLN auth is an in-memory rune minted via `lightning-cli createrune` over `docker exec`. LND runs with `--no-macaroons` and the client skips TLS verification, its REST/gRPC control APIs bound to `127.0.0.1` — safe only because those APIs are loopback-only on a single-host regtest with throwaway funds — so the factory reads no macaroon or cert off disk and needs no `chown`.
+**Provisioning: storage, config & auth.** A node's container takes its whole configuration as command-line flags and keeps all on-disk state in the **anonymous Docker volume** declared by each daemon image (`/root/.lightning`, `/root/.lnd`) — never a host bind mount, so no node data lands on a host path outside Docker's own data root (which, at scale, the operator backs with `tmpfs` — see [DEPLOYMENT.md](DEPLOYMENT.md)). The volume rides with the container across `StopNode`/`StartNode` and is reclaimed by `docker rm -v` at `decommission`. CLN auth is an in-memory rune minted via `lightning-cli createrune` over `docker exec`. LND runs with `--no-macaroons` and the client skips TLS verification, its REST/gRPC control APIs bound to `127.0.0.1` — safe only because those APIs are loopback-only on a single-host regtest with throwaway funds — so the factory reads no macaroon or cert off disk and needs no `chown`. LDK Server's image declares no volume: its state (`/root/.ldk-server`) lives in the container's writable layer, which rides with the container the same way and is removed with it. LDK Server always requires its macaroon, so the factory reads the admin macaroon over `docker exec`; the client skips TLS verification on the loopback-bound gRPC API, as for LND.
 
 ### 10.4 Scheduler
 

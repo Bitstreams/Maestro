@@ -2,7 +2,7 @@
 //!
 //! Subcommands:
 //!   - `conduct` — parse an experiment YAML, bring up Docker-based settlement (bitcoind regtest) and node factories
-//!     (CLN, LND), and hand control to the engine. `--dry-run` validates the experiment + topology without launching.
+//!     (CLN, LND, LDK), and hand control to the engine. `--dry-run` validates the experiment + topology without launching.
 //!   - `reprise` — finish belief snapshots a crashed run left unarchived: offline, no Docker. See SPEC §12.2.
 
 use std::collections::HashMap;
@@ -17,6 +17,7 @@ use maestro_container::ContainerManager;
 use maestro_engine::actions::lifecycle::NodeFactory;
 use maestro_engine::host::bitcoind::BitcoindContainer;
 use maestro_engine::host::cln_factory::ClnFactory;
+use maestro_engine::host::ldk_factory::LdkFactory;
 use maestro_engine::host::lnd_factory::LndFactory;
 use maestro_engine::host::net::{CONTAINER_NAME_PREFIX, HostConfig};
 use maestro_engine::host::router::FactoryRouter;
@@ -78,6 +79,9 @@ struct ConductArgs {
     /// Override the LND image. Default `lightninglabs/lnd:v0.20.1-beta`.
     #[arg(long)]
     lnd_image: Option<String>,
+    /// Override the LDK Server image. Default `ldk-server:3dd35e8`, built locally (see README).
+    #[arg(long)]
+    ldk_image: Option<String>,
 
     /// Validate the experiment and topology, but do not run.
     #[arg(long)]
@@ -215,6 +219,9 @@ async fn conduct(args: ConductArgs) -> ExitCode {
     if let Some(img) = args.lnd_image.clone() {
         host_config.lnd_image = img;
     }
+    if let Some(img) = args.ldk_image.clone() {
+        host_config.ldk_image = img;
+    }
 
     // 3. Launch bitcoind.
     println!("launching bitcoind ({})...", host_config.bitcoind_image);
@@ -227,15 +234,18 @@ async fn conduct(args: ConductArgs) -> ExitCode {
     };
     let settlement: Arc<dyn SettlementBackend> = bitcoind;
 
-    // 4. Build CLN and LND factories. Concrete Arcs are also kept locally for `peer_address`, which calls the
+    // 4. Build the node factories. Concrete Arcs are also kept locally for `peer_address`, which calls the
     //    impl-specific `p2p_port_for` not on the `NodeFactory` trait.
     let cln_factory = Arc::new(ClnFactory::new(cm.clone(), host_config.clone()));
     let lnd_factory = Arc::new(LndFactory::new(cm.clone(), host_config.clone()));
+    let ldk_factory = Arc::new(LdkFactory::new(cm.clone(), host_config.clone()));
     let cln_for_peer = cln_factory.clone();
     let lnd_for_peer = lnd_factory.clone();
+    let ldk_for_peer = ldk_factory.clone();
     let factory: Arc<dyn NodeFactory> = Arc::new(FactoryRouter::new(HashMap::from([
         (maestro_types::Implementation::Cln, cln_factory as Arc<dyn NodeFactory>),
         (maestro_types::Implementation::Lnd, lnd_factory as Arc<dyn NodeFactory>),
+        (maestro_types::Implementation::Ldk, ldk_factory as Arc<dyn NodeFactory>),
     ])));
 
     // 5. Run the engine.
@@ -246,13 +256,16 @@ async fn conduct(args: ConductArgs) -> ExitCode {
         settlement,
         factory,
         // alias → `host:port` for the local daemon to dial. Host network ⇒ 127.0.0.1; port is the alias's allocated p2p
-        // port. Ask both factories — the matching impl returns Some. Unprovisioned alias gets a clearly-marked sentinel
+        // port. Ask every factory — the matching impl returns Some. Unprovisioned alias gets a clearly-marked sentinel
         // string.
         peer_address: Arc::new(move |alias: &str| {
             if let Some(p) = cln_for_peer.p2p_port_for(alias) {
                 return format!("127.0.0.1:{p}");
             }
             if let Some(p) = lnd_for_peer.p2p_port_for(alias) {
+                return format!("127.0.0.1:{p}");
+            }
+            if let Some(p) = ldk_for_peer.p2p_port_for(alias) {
                 return format!("127.0.0.1:{p}");
             }
             // Surfaces as a parse error inside connect_peer — loudest failure mode short of panicking on bad topology.

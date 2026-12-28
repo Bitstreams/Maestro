@@ -72,6 +72,7 @@ fn state_extension(implementation: Implementation) -> &'static str {
     match implementation {
         Implementation::Lnd => "lndstate",
         Implementation::Cln => "clnstate",
+        Implementation::Ldk => "ldkstate",
     }
 }
 
