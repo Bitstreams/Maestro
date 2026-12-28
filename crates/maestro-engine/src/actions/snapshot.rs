@@ -60,20 +60,27 @@ pub async fn handle(ctx: ActionContext, action: Snapshot, cancel: CancellationTo
     }
 
     // Capture each observer's raw belief state — no curve compute; that's deferred to post-teardown (SPEC §12.2).
-    let mut states: Vec<(String, RawBeliefState)> = Vec::new();
-    for alias in observer_aliases {
-        if cancel.is_cancelled() {
-            return ActionOutcome::Cancelled;
+    let captures = observer_aliases.into_iter().map(|alias| {
+        let (ctx, network) = (&ctx, &network);
+        async move {
+            let Some(backend) = ctx.backends.get(&alias) else {
+                warn!(node = %alias, "Snapshot: backend not registered; skipping");
+                return None;
+            };
+            match backend.snapshot_state(network, &ctx.aliases).await {
+                Ok(state) => Some((alias, state)),
+                Err(e) => {
+                    warn!(error = %e, node = %alias, "Snapshot: snapshot_state failed; skipping");
+                    None
+                }
+            }
         }
-        let Some(backend) = ctx.backends.get(&alias) else {
-            warn!(node = %alias, "Snapshot: backend not registered; skipping");
-            continue;
-        };
-        match backend.snapshot_state(&network, &ctx.aliases).await {
-            Ok(state) => states.push((alias, state)),
-            Err(e) => warn!(error = %e, node = %alias, "Snapshot: snapshot_state failed; skipping"),
-        }
-    }
+    });
+    let states: Vec<(String, RawBeliefState)> = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return ActionOutcome::Cancelled,
+        captured = futures::future::join_all(captures) => captured.into_iter().flatten().collect(),
+    };
 
     let Some(writer) = ctx.snapshot_writer.as_ref() else {
         debug!("Snapshot: no SnapshotWriter wired (dry-run/test); not writing");
@@ -108,6 +115,7 @@ mod tests {
     use maestro_types::Implementation;
     use maestro_types::Network;
     use std::path::Path;
+    use std::time::Duration;
     use tokio_util::sync::CancellationToken;
 
     fn read_json(path: &Path) -> serde_json::Value {
@@ -225,6 +233,20 @@ mod tests {
         let state_dir = tc.run_dir.path().join("test/state");
         assert!(state_dir.join("alice.clnstate").is_file());
         assert!(!state_dir.join("bob.clnstate").exists(), "removed backend → no state file");
+    }
+
+    /// Two observers that each take a second to answer are captured in less than two.
+    #[tokio::test(start_paused = true)]
+    async fn asks_all_observers_at_the_same_time() {
+        let tc = build_test_ctx(Network::new(), None);
+        for (alias, public_key) in [("alice", "pk-alice"), ("bob", "pk-bob")] {
+            add_test_node(&tc.ctx, alias, public_key).await.set_snapshot_state_delay(Duration::from_secs(1));
+        }
+        let started = tokio::time::Instant::now();
+        assert_eq!(snapshot_all(&tc.ctx).await, ActionOutcome::Completed);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let state_dir = tc.run_dir.path().join("test/state");
+        assert!(state_dir.join("alice.clnstate").is_file() && state_dir.join("bob.clnstate").is_file());
     }
 
     #[tokio::test]

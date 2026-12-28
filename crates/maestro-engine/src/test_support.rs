@@ -15,6 +15,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::stream::BoxStream;
@@ -55,6 +56,8 @@ pub struct MockBackend {
     pub force_next_error: Arc<Mutex<bool>>,
     /// Stub for `snapshot_state()`. `None` → a valid empty CLN state. Tests populate via `set_snapshot_state`.
     pub snapshot_state_returns: Arc<Mutex<Option<RawBeliefState>>>,
+    /// How long `snapshot_state()` takes to answer. Tests set it via `set_snapshot_state_delay`.
+    pub snapshot_state_delay: Arc<Mutex<Duration>>,
     /// Stub for `local_channel_balances()`. Tests populate via `set_balances_response`.
     pub balances_returns: Arc<Mutex<Vec<(String, u64)>>>,
 }
@@ -67,6 +70,7 @@ impl MockBackend {
             open_channel_returns: Arc::new(Mutex::new(None)),
             force_next_error: Arc::new(Mutex::new(false)),
             snapshot_state_returns: Arc::new(Mutex::new(None)),
+            snapshot_state_delay: Arc::new(Mutex::new(Duration::ZERO)),
             balances_returns: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -81,6 +85,10 @@ impl MockBackend {
 
     pub fn set_snapshot_state(&self, state: RawBeliefState) {
         *self.snapshot_state_returns.lock().unwrap() = Some(state);
+    }
+
+    pub fn set_snapshot_state_delay(&self, delay: Duration) {
+        *self.snapshot_state_delay.lock().unwrap() = delay;
     }
 
     pub fn set_balances_response(&self, balances: Vec<(String, u64)>) {
@@ -171,6 +179,8 @@ impl NodeBackend for MockBackend {
         _network: &Network,
         _aliases: &maestro_backend::AliasMap,
     ) -> Result<RawBeliefState, BackendError> {
+        let delay = *self.snapshot_state_delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
         Ok(self
             .snapshot_state_returns
             .lock()
