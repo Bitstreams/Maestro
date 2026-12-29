@@ -2,6 +2,7 @@
 //! git commit (+ `-dirty`), so `maestro --version` and the run log identify the exact build. Falls back to the
 //! manifest version / `unknown` outside a git checkout.
 
+use std::collections::HashMap;
 use std::process::Command;
 
 fn main() {
@@ -13,6 +14,15 @@ fn main() {
         .unwrap_or(false);
     let semver =
         derive_semver().unwrap_or_else(|| std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".into()));
+    // Off the default branch, the branch name marks the build as a SemVer pre-release (SPEC §2.7).
+    let branch = git(&["branch", "--show-current"]).filter(|branch| !branch.is_empty());
+    let default = git(&["symbolic-ref", "refs/remotes/origin/HEAD"]);
+    let semver = match (branch, default) {
+        (Some(branch), Some(default)) if default != format!("refs/remotes/origin/{branch}") => {
+            format!("{semver}-{}", branch.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "-"))
+        }
+        _ => semver,
+    };
     let suffix = if dirty { "-dirty" } else { "" };
     println!("cargo:rustc-env=MAESTRO_VERSION={semver} ({commit}{suffix})");
 
@@ -30,34 +40,53 @@ fn main() {
     }
 }
 
-/// Fold the full commit history (oldest→newest) into a semver via Conventional-Commit rules: breaking
+/// Fold the first-parent history (oldest→newest) into a semver via Conventional-Commit rules. Each commit on
+/// that line counts once, as the biggest change among the commits it brings in: breaking
 /// (`!` or a `BREAKING CHANGE:` footer) bumps major, `feat` minor, `fix` patch; other types don't bump.
 /// `None` outside a git checkout. See SPEC §2.7 for the exact mapping and caveats.
 fn derive_semver() -> Option<String> {
-    let out = Command::new("git").args(["log", "--reverse", "--format=%x1e%B"]).output().ok()?;
+    let mainline = git(&["rev-list", "--first-parent", "--reverse", "HEAD"])?;
+    let out = Command::new("git").args(["log", "--format=%x1e%H %P%n%B"]).output().ok()?;
     if !out.status.success() {
         return None;
     }
     let log = String::from_utf8_lossy(&out.stdout);
+    let mut commits = HashMap::new();
+    for record in log.split('\u{1e}').filter(|r| !r.trim().is_empty()) {
+        let (hashes, msg) = record.split_once('\n')?;
+        let mut hashes = hashes.split_whitespace();
+        let hash = hashes.next()?;
+        commits.insert(hash, (hashes.collect::<Vec<_>>(), msg));
+    }
     let (mut major, mut minor, mut patch) = (0u64, 0u64, 0u64);
-    for msg in log.split('\u{1e}').filter(|m| !m.trim().is_empty()) {
-        let subject = msg.trim_start().lines().next().unwrap_or("");
-        let Some((prefix, _)) = subject.split_once(':') else {
-            continue; // not a conventional commit
-        };
-        let breaking = prefix.trim_end().ends_with('!')
-            || msg.lines().any(|l| {
-                let t = l.trim_start();
-                t.starts_with("BREAKING CHANGE:") || t.starts_with("BREAKING-CHANGE:")
-            });
-        let kind = prefix.split(['(', '!']).next().unwrap_or("").trim().to_ascii_lowercase();
+    for commit in mainline.lines() {
+        let (mut breaking, mut feat, mut fix) = (false, false, false);
+        let mut pending = vec![commit];
+        while let Some(hash) = pending.pop() {
+            let Some((parents, msg)) = commits.remove(hash) else {
+                continue; // already counted
+            };
+            pending.extend(parents);
+            let subject = msg.trim_start().lines().next().unwrap_or("");
+            let Some((prefix, _)) = subject.split_once(':') else {
+                continue; // not a conventional commit
+            };
+            breaking |= prefix.trim_end().ends_with('!')
+                || msg.lines().any(|l| {
+                    let t = l.trim_start();
+                    t.starts_with("BREAKING CHANGE:") || t.starts_with("BREAKING-CHANGE:")
+                });
+            let kind = prefix.split(['(', '!']).next().unwrap_or("").trim().to_ascii_lowercase();
+            feat |= kind == "feat";
+            fix |= kind == "fix";
+        }
         if breaking {
             major += 1;
             (minor, patch) = (0, 0);
-        } else if kind == "feat" {
+        } else if feat {
             minor += 1;
             patch = 0;
-        } else if kind == "fix" {
+        } else if fix {
             patch += 1;
         }
     }
