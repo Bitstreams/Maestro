@@ -207,8 +207,7 @@ fn parse_bimodal_params(value: &Value) -> Option<BimodalParams> {
     let scale_msat = bimodal
         .get("scale_msat")
         .and_then(|v| v.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v.as_u64()))?;
-    // `decay_time` may be reported as a Go duration string ("604800s") or nanosecond string ("604800000000000") or
-    // as seconds depending on LND version. Try common shapes.
+    // LND reports `decay_time` in seconds.
     let decay_time_seconds = bimodal
         .get("decay_time")
         .and_then(parse_duration_seconds)
@@ -220,16 +219,11 @@ fn parse_bimodal_params(value: &Value) -> Option<BimodalParams> {
 }
 
 fn parse_duration_seconds(v: &Value) -> Option<u64> {
-    // Go duration string e.g. "604800s" or numeric nanoseconds.
-    if let Some(s) = v.as_str() {
-        if let Some(num) = s.strip_suffix('s').and_then(|n| n.parse::<u64>().ok()) {
-            return Some(num);
-        }
-        if let Ok(nanos) = s.parse::<u64>() {
-            return Some(nanos / 1_000_000_000);
-        }
+    // A decimal string, with or without a trailing "s", or a number.
+    match v.as_str() {
+        Some(s) => s.strip_suffix('s').unwrap_or(s).parse().ok(),
+        None => v.as_u64(),
     }
-    v.as_u64().map(|nanos| nanos / 1_000_000_000)
 }
 
 #[cfg(test)]
@@ -339,11 +333,11 @@ mod tests {
     }
 
     #[test]
-    fn parse_bimodal_params_nanoseconds_form() {
+    fn parse_bimodal_params_plain_seconds_form() {
         let v = json!({
             "config": {
                 "estimator": "BIMODAL",
-                "bimodal": { "scale_msat": "300000000", "decay_time": "604800000000000" }
+                "bimodal": { "scale_msat": "300000000", "decay_time": "604800" }
             }
         });
         let p = parse_bimodal_params(&v).unwrap();

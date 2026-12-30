@@ -164,6 +164,8 @@ impl NodeFactory for LndFactory {
             "--no-macaroons".into(),
             // Wumbo: allow channels above the BOLT 0.168 BTC cap.
             "--protocol.wumbo-channels".into(),
+            // Bimodal: the estimator the belief snapshot computes its curves with. LND defaults to apriori.
+            "--routerrpc.estimator=bimodal".into(),
             "--bitcoin.active".into(),
             "--bitcoin.regtest".into(),
             "--bitcoin.node=bitcoind".into(),
