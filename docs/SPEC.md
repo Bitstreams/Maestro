@@ -66,7 +66,7 @@ The version identifies the exact build, so any run traces back to its source rev
 
 ## 3. Architecture
 
-Ten crates, acyclic.
+Eleven crates, acyclic.
 
 | Crate | Depends on |
 |---|---|
@@ -78,6 +78,7 @@ Ten crates, acyclic.
 | `maestro-bitcoind` | `maestro-types`, `maestro-backend`, `maestro-container` |
 | `maestro-cln` | `maestro-types`, `maestro-backend`, `maestro-container` |
 | `maestro-lnd` | `maestro-types`, `maestro-backend`, `maestro-container` |
+| `maestro-ldk` | `maestro-types`, `maestro-backend` |
 | `maestro-engine` | all above |
 | `maestro` (CLI binary) | `maestro-engine`, `maestro-backend`, `maestro-container`, `maestro-experiment`, `maestro-graph`, `maestro-types` |
 
@@ -94,7 +95,7 @@ Defined in `maestro-types`. No I/O. No async.
 ### 4.1 Closed enums
 
 ```rust
-enum Implementation { Cln, Lnd }
+enum Implementation { Cln, Lnd, Ldk }
 enum Close          { Cooperative, Unilateral }   // default Cooperative
 enum StopMode       { Graceful, Crash }           // default Graceful
 ```
@@ -460,7 +461,7 @@ maestro_graph::load_file(path) -> Result<Network, LoadError>
 
 ### 6.1 Required attributes
 
-- Node: `implementation` ∈ `{cln, lnd}`.
+- Node: `implementation` ∈ `{cln, lnd, ldk}`.
 - Edge: `capacity` (`u64`).
 
 ### 6.2 Optional attributes and defaults
@@ -705,9 +706,9 @@ struct Snapshot { target: NodeTarget }
 1. Read-lock `Network`; clone it.
 2. For each registered backend, overlay `backend.local_channel_balances()` onto the clone (authoritative balances at capture time). `balance > capacity` is clamped to `capacity` with a warning.
 3. For each observer alias, `backend.snapshot_state(&network, &aliases)` → `RawBeliefState` (the daemon's raw learned model, resolved to topology channel aliases — no per-edge compute). Backends that error are logged and skipped.
-4. Write `<output-dir>/<task>/topology.json` + `<task>/state/<observer>.{lnd,cln}state`, then emit `GraphSnapshot { task, path }` where `path` is the `<task>.tar.gzip` archive the post-teardown pass produces.
+4. Write `<output-dir>/<task>/topology.json` + `<task>/state/<observer>.{lnd,cln,ldk}state`, then emit `GraphSnapshot { task, path }` where `path` is the `<task>.tar.gzip` archive the post-teardown pass produces.
 
-Belief curves and Brier scores are **not** computed here. After teardown — daemons gone, their RAM free — the engine expands each alias-keyed `.{lnd,cln}state` into curves via the implementation's `beliefs_from_state` port and Brier-scores it (§13) against the captured ground truth (`topology.json`), streaming one observer at a time into `<task>/beliefs/<observer>.json` (curves) and one appended line of `<task>/brier_scores.jsonl` (scores). Because the state is already alias-keyed, this pass reads only the files on disk — no live engine state. Deferring keeps the capture near-instant and bounds engine memory: the dense `observers × edges` curves never co-reside with the running fleet, and splitting the small Brier scores into their own streamed file keeps them readable without touching the large per-observer curve files. Once a task's observers are written, the engine packs its `<task>/` directory into a single gzipped `<task>.tar.gzip` and removes the directory — that archive is the snapshot's final on-disk artifact.
+Belief curves and Brier scores are **not** computed here. After teardown — daemons gone, their RAM free — the engine expands each alias-keyed `.{lnd,cln,ldk}state` into curves via the implementation's `beliefs_from_state` and Brier-scores it (§13) against the captured ground truth (`topology.json`), streaming one observer at a time into `<task>/beliefs/<observer>.json` (curves) and one appended line of `<task>/brier_scores.jsonl` (scores). Because the state is already alias-keyed, this pass reads only the files on disk — no live engine state. Deferring keeps the capture near-instant and bounds engine memory: the dense `observers × edges` curves never co-reside with the running fleet, and splitting the small Brier scores into their own streamed file keeps them readable without touching the large per-observer curve files. Once a task's observers are written, the engine packs its `<task>/` directory into a single gzipped `<task>.tar.gzip` and removes the directory — that archive is the snapshot's final on-disk artifact.
 
 That pass depends on nothing but the on-disk files, so it is replayable offline: if a run ends before the pass runs — or dies partway through it — the captured `<task>/` directories are left unarchived, and `maestro reprise <run-dir>` completes them — the same `compute_dir`, fed by a filesystem scan instead of the in-memory worklist (a surviving `<task>/` directory is an unfinished task; a `<task>.tar.gzip` is a finished one). Only state that never reached disk — a crash mid-capture — is unrecoverable.
 
@@ -777,7 +778,7 @@ Contract:
 - `subscribe_events` may emit `BalanceDelta` (incremental) or `BalanceSet` (absolute). At least one `BalanceSet` per channel is emitted on subscription startup so that consumers can establish ground truth without prior delta history.
 - `reconcile` re-emits `BalanceSet` for every channel known to the backend. Called by the engine to recover from broadcast-channel lag (§11.4).
 - `local_channel_balances` returns daemon-keyed pairs; the engine translates through `AliasMap`.
-- `snapshot_state` returns the observer's raw learned routing model (LND Mission Control + bimodal params, CLN askrene bounds), JSON-serialized and tagged by implementation (`RawBeliefState`). The backend resolves daemon-side identifiers (pubkeys, scids) to topology channel aliases via `network` and `aliases` at capture, so the state is alias-keyed and self-contained for offline analysis — no per-edge curve compute here. Curves are a pure function of this state, expanded post-teardown by each implementation's `beliefs_from_state` port (§12.2). A default impl errors; non-belief backends are logged and skipped.
+- `snapshot_state` returns the observer's raw learned routing model (LND Mission Control + bimodal params, CLN askrene bounds, LDK's exported scorer + the channels of its graph), JSON-serialized and tagged by implementation (`RawBeliefState`). The backend resolves daemon-side identifiers (pubkeys, scids) to topology channel aliases via `network` and `aliases` at capture, so the state is alias-keyed and self-contained for offline analysis — no per-edge curve compute here. Curves are a pure function of this state, expanded post-teardown by each implementation's `beliefs_from_state` (§12.2): a port of the daemon's model for LND and CLN, rust-lightning's own scorer for LDK. A default impl errors; non-belief backends are logged and skipped.
 - All channel arguments passed to the backend are daemon-side identifiers, never aliases.
 
 ### 8.3 BackendError
@@ -858,6 +859,7 @@ maestro conduct <path>
         [--bitcoind-image <ref>]
         [--cln-image <ref>]
         [--lnd-image <ref>]
+        [--ldk-image <ref>]
         [--dry-run]
 
 maestro reprise <run-dir>                  # finish a crashed run's snapshots (§12.2)
@@ -897,15 +899,15 @@ After all nodes are up:
 
 6. Fund every source node in **one settlement transaction** (`sendmany`, one output per source address), then mine 6 blocks to confirm. A single tx keeps the funding I/O to one tx + a handful of blocks rather than the O(sources) blocks (one mined per transfer) it used to cost — which dominated the bring-up bitcoind storm. All sources' wallets are then polled **concurrently** under a single settle deadline (default 180 s) — sequential per-node polling let early-checked nodes time out before syncing and proceed underfunded, which then underflowed at channel-open. Timeout is non-fatal, but a source still below target will likely fail to open its channels (logged as `sources below funding target after settle`).
 7. Connect peers, deduped by sorted alias pair, fanned out concurrently (bounded) — peer connects are quick control-API calls with no chain dependency, so they parallelize cleanly.
-8. For each Lightning channel (selected by canonical side, where `source < destination`), call `source.open_channel(destination_pubkey, capacity, push)`, where `push = capacity − funder_balance` realizes the topology's balance split. The opener must retain its channel reserve (~1% of capacity) + the commitment fee, so the topology's canonical-source balance must be at least that (≈ 1% + ~30 000 sat) or the open is rejected — a near-empty funder state only arises post-open via routing, not at open, so generators must floor it (see §6). Bind both directional aliases to the returned daemon identifier. Emit synthetic `ChannelOpened` events for both directions. `open_channel` retries transient failures to a deadline before giving up: the funder's wallet not yet synced to the chain tip, or — under the load of many concurrent opens — a funding handshake that goes stale so the fundee's reservation lapses, which the fundee reports as `funding failed due to internal error`. A fresh attempt re-establishes the reservation.
+8. For each Lightning channel (selected by canonical side, where `source < destination`), call `source.open_channel(destination_pubkey, capacity, push)`, where `push = capacity − funder_balance` realizes the topology's balance split. The opener must retain its channel reserve (~1% of capacity) + the commitment fee, so the topology's canonical-source balance must be at least that (≈ 1% + ~30 000 sat) or the open is rejected — a near-empty funder state only arises post-open via routing, not at open, so generators must floor it (see §6). Bind both directional aliases to the returned daemon identifier. Emit synthetic `ChannelOpened` events for both directions. `open_channel` retries transient failures to a deadline before giving up: the funder's wallet not yet synced to the chain tip, an LDK funder's wallet not yet counting the change of its previous open as spendable, or — under the load of many concurrent opens — a funding handshake that goes stale so the fundee's reservation lapses, which the fundee reports as `funding failed due to internal error`. A fresh attempt re-establishes the reservation.
 8b. **Opens run in per-source rounds — concurrent across sources, serialized within one.** A CLN source is funded as a *single* UTXO (step 6) and opens its channels by chaining change outputs off it: open 1 spends the UTXO and yields change, open 2 spends that change (`minconf 0`), and so on. So a source's opens **must not run concurrently**, or they race for that one UTXO and all but the first fail (`Could not afford … 0 available UTXOs`). Opens are therefore grouped by source: round *r* opens the r-th channel of every source at once — distinct sources, distinct UTXOs, no contention — bounded to `OPEN_CONCURRENCY` in flight, while each source's channels span successive rounds in order, preserving its change-chain. Mine `--confirmation-blocks` and pause briefly every `OPEN_MINE_INTERVAL` opens, counted across rounds. The mine confirms the funding txs and drains them from the mempool: each open spends its source's prior change, so a source's whole run is one unconfirmed chain rooted in the single `sendmany`, and letting too many accumulate unconfirmed bogs down bitcoind and the daemons' funding bookkeeping until an open hangs past the client RPC timeout. The cadence counts **opens, not rounds** — a low-degree topology has only a handful of rounds, so a per-round cadence could fail to fire until most of the graph sat unconfirmed. Counting opens caps the unconfirmed pile at roughly one round regardless of degree distribution, with far fewer mines than a per-batch scheme, so daemons stay synced to the tip. It also keeps every node under LND's funder-side `pendingChansLimit` (`--maxpendingchannels` governs only inbound, per-peer). The deep unconfirmed change-chains this permits are safe because bitcoind runs with raised `-limitancestorcount`/`-limitdescendantcount`. The pause drains the post-mine sync storm — every daemon hits the single bitcoind to process the new blocks (hence its raised `rpcthreads`/`rpcworkqueue` and generous client RPC timeout).
 9. A final mine of `--confirmation-blocks` blocks confirms any rounds opened since the last in-loop mine.
-9b. **Wait for channels to activate.** Poll every node until it reports its channels in the daemon's ready-to-route state (CLN `CHANNELD_NORMAL`, LND open — pending/awaiting-lockin excluded). Bring-up's contract is "network ready", not "funding broadcast": without this gate a follow-on task fires before the open's `channel_ready` handshake completes and fails to route ("not reachable directly"). Each node polls its own control API (not bitcoind), bounded by a deadline and non-fatal — past it, bring-up proceeds with a per-node warning.
+9b. **Wait for channels to activate.** Poll every node until it reports its channels in the daemon's ready-to-route state (CLN `CHANNELD_NORMAL`, LND open, LDK `is_channel_ready` — pending/awaiting-lockin excluded). Bring-up's contract is "network ready", not "funding broadcast": without this gate a follow-on task fires before the open's `channel_ready` handshake completes and fails to route ("not reachable directly"). Each node polls its own control API (not bitcoind), bounded by a deadline and non-fatal — past it, bring-up proceeds with a per-node warning.
 10. For each opened channel, push the initial policy from the topology via `update_policy`, one call per field, fanned out concurrently across channels (bounded). A field the backend cannot set fails its call; bring-up logs a warning and continues.
 
 **Readiness.** Each node's probe polls until exit 0 or timeout. If it finds the container has exited (Docker `409`), bring-up fails that node at once instead of polling a dead container, embedding the container's last buffered stdout in the error — so a daemon that crashed on startup reports *why* in the run log, with no volume left behind.
 
-**Provisioning: storage, config & auth.** A node's container takes its whole configuration as command-line flags and keeps all on-disk state in the **anonymous Docker volume** declared by each daemon image (`/root/.lightning`, `/root/.lnd`) — never a host bind mount, so no node data lands on a host path outside Docker's own data root (which, at scale, the operator backs with `tmpfs` — see [DEPLOYMENT.md](DEPLOYMENT.md)). The volume rides with the container across `StopNode`/`StartNode` and is reclaimed by `docker rm -v` at `decommission`. CLN auth is an in-memory rune minted via `lightning-cli createrune` over `docker exec`. LND runs with `--no-macaroons` and the client skips TLS verification, its REST/gRPC control APIs bound to `127.0.0.1` — safe only because those APIs are loopback-only on a single-host regtest with throwaway funds — so the factory reads no macaroon or cert off disk and needs no `chown`.
+**Provisioning: storage, config & auth.** A node's container takes its whole configuration as command-line flags and keeps all on-disk state in the **anonymous Docker volume** declared by each daemon image (`/root/.lightning`, `/root/.lnd`) — never a host bind mount, so no node data lands on a host path outside Docker's own data root (which, at scale, the operator backs with `tmpfs` — see [DEPLOYMENT.md](DEPLOYMENT.md)). The volume rides with the container across `StopNode`/`StartNode` and is reclaimed by `docker rm -v` at `decommission`. CLN auth is an in-memory rune minted via `lightning-cli createrune` over `docker exec`. LND runs with `--no-macaroons` and the client skips TLS verification, its REST/gRPC control APIs bound to `127.0.0.1` — safe only because those APIs are loopback-only on a single-host regtest with throwaway funds — so the factory reads no macaroon or cert off disk and needs no `chown`. LDK Server's image declares no volume: its state (`/root/.ldk-server`) lives in the container's writable layer, which rides with the container the same way and is removed with it. LDK Server always requires its macaroon, so the factory reads the admin macaroon over `docker exec`; the client skips TLS verification on the loopback-bound gRPC API, as for LND.
 
 ### 10.4 Scheduler
 
@@ -1005,11 +1007,11 @@ For each `Snapshot` action, a gzipped tarball `<output-dir>/<task>.tar.gzip`. Th
 | Path | When | Content |
 |---|---|---|
 | `topology.json` | live | `{ task, timestamp, topology: Network }` — ground truth with overlaid authoritative balances |
-| `state/<observer>.{lnd,cln}state` | live | The observer's raw `RawBeliefState` JSON, keyed by topology channel alias — per-edge LND Mission Control history + bimodal params, or per-edge CLN askrene `(floor, ceiling)` bounds (§8.2). The compact generator of the curves. |
+| `state/<observer>.{lnd,cln,ldk}state` | live | The observer's raw `RawBeliefState` JSON, keyed by topology channel alias — per-edge LND Mission Control history + bimodal params, per-edge CLN askrene `(floor, ceiling)` bounds, or LDK's exported scorer + the channels of its graph (§8.2). The compact generator of the curves. |
 | `beliefs/<observer>.json` | post-teardown | `{ task, timestamp, observer, beliefs: ChannelBeliefs }` — one observer's belief curves (the large half, kept per-observer) |
 | `brier_scores.jsonl` | post-teardown | One `{ observer, brier: { <channel>: { brier, distance, kind } } }` object per line — every observer's Brier scores in one file (the small half); `task`/`timestamp` shared, from `topology.json` |
 
-The `.{lnd,cln}state` files are retained inside the archive and alias-keyed: after unpacking, the analysis layer can re-derive the curves with the same ports (`maestro_lnd::beliefs_from_state` / `maestro_cln::beliefs_from_state`) and join them straight to `topology.json` — no alias map needed. `beliefs/<observer>.json` and `brier_scores.jsonl` share the `task`/`timestamp` header in `topology.json`.
+The `.{lnd,cln,ldk}state` files are retained inside the archive and alias-keyed: after unpacking, the analysis layer can re-derive the curves with the same functions (`maestro_lnd::beliefs_from_state` / `maestro_cln::beliefs_from_state` / `maestro_ldk::beliefs_from_state`) and join them straight to `topology.json` — no alias map needed. `beliefs/<observer>.json` and `brier_scores.jsonl` share the `task`/`timestamp` header in `topology.json`.
 
 `events.jsonl` carries a `graph_snapshot { task, path }` record where `path` is the `<task>.tar.gzip` archive (relative to the output directory) so the timeline aligns. Consumption guide in [ANALYSIS.md §3](ANALYSIS.md#3-snapshot-directory).
 
@@ -1071,7 +1073,7 @@ BFS uses an undirected adjacency built from `Network.channels` including `closed
 
 The following are deliberately excluded.
 
-**Backends.** LDK, Eclair, Electrum. Two implementations keeps the trait honest; more changes nothing useful.
+**Backends.** Eclair, Electrum.
 
 **Schema.** Mid-experiment topology evolution from GraphML-embedded events. Cross-axis predicate targeting. A `sample` target variant. `_msat` field suffixes. String-keyed attribute maps outside `metadata`. Per-direction `Direction` qualifiers in predicates.
 

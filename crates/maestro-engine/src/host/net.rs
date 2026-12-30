@@ -13,6 +13,8 @@ pub struct HostConfig {
     pub cln_image: String,
     /// Default `v0.20.1-beta`: latest non-RC patch in the v0.20 series. LND's `-beta` is permanent (no 1.0 yet).
     pub lnd_image: String,
+    /// LDK Server publishes no image; the default tag names one built locally from its source. See README.
+    pub ldk_image: String,
     /// Containers resolve each other by alias on this network.
     pub network_name: String,
     pub bitcoind_rpc_base_port: u16,
@@ -25,6 +27,8 @@ pub struct HostConfig {
     /// Far from `cln_p2p_base_port` so each impl's allocator can grow into thousands without colliding. (Previously
     /// 19736 → CLN #2 and LND #1 both bound 19736.)
     pub lnd_p2p_base_port: u16,
+    pub ldk_grpc_base_port: u16,
+    pub ldk_p2p_base_port: u16,
     pub bitcoind_rpc_user: String,
     pub bitcoind_rpc_password: String,
 }
@@ -35,6 +39,7 @@ impl Default for HostConfig {
             bitcoind_image: "bitcoin/bitcoin:27.0".into(),
             cln_image: "elementsproject/lightningd:v25.05".into(),
             lnd_image: "lightninglabs/lnd:v0.20.1-beta".into(),
+            ldk_image: "ldk-server:3dd35e8".into(),
             network_name: format!(
                 "{CONTAINER_NAME_PREFIX}{}",
                 std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -47,6 +52,8 @@ impl Default for HostConfig {
             lnd_rest_base_port: 18080,
             lnd_grpc_base_port: 10009,
             lnd_p2p_base_port: 29735,
+            ldk_grpc_base_port: 13536,
+            ldk_p2p_base_port: 23735,
             bitcoind_rpc_user: "maestro".into(),
             bitcoind_rpc_password: "maestro".into(),
         }
@@ -113,6 +120,7 @@ mod tests {
         assert!(c.bitcoind_image.starts_with("bitcoin/bitcoin:"));
         assert!(c.cln_image.starts_with("elementsproject/lightningd:"));
         assert!(c.lnd_image.starts_with("lightninglabs/lnd:"));
+        assert!(c.ldk_image.starts_with("ldk-server:"));
         assert_eq!(c.bitcoind_rpc_base_port, 18443);
     }
 

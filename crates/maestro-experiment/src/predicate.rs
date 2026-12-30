@@ -121,7 +121,8 @@ fn parse_implementation(input: &str, attr: &str) -> Result<Implementation, Strin
     match input {
         "cln" => Ok(Implementation::Cln),
         "lnd" => Ok(Implementation::Lnd),
-        _ => Err(format!("`{attr}` expects `cln` or `lnd`, got `{input}`")),
+        "ldk" => Ok(Implementation::Ldk),
+        _ => Err(format!("`{attr}` expects `cln`, `lnd` or `ldk`, got `{input}`")),
     }
 }
 
