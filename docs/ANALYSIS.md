@@ -1,6 +1,6 @@
 # Maestro — Analysis
 
-How to read Maestro's run output. Audience: anyone consuming `events.jsonl` and the snapshot triple — supervisors, collaborators, future-you. Assumes you know the SPEC vocabulary; see [`GLOSSARY.md`](GLOSSARY.md) for terms.
+How to read Maestro's run output. Audience: anyone consuming `events.jsonl` and the snapshot triple, such as supervisors and collaborators. Assumes you know the SPEC vocabulary; see [`GLOSSARY.md`](GLOSSARY.md) for terms.
 
 ---
 

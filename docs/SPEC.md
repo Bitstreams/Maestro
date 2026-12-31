@@ -54,7 +54,7 @@ All randomness derives from a single `seed: u64` in the experiment file through 
 
 ### 2.7 Versioning & build provenance
 
-The version identifies the exact build, so any run traces back to its source revision (§2.6). It is *derived*, never hand-edited.
+The version identifies the exact build, so any run traces back to its source revision (§2.6). It is *derived* from the commit history, never hand-edited; [`CONTRIBUTING.md`](CONTRIBUTING.md) says how commits are written and branches merged so that it comes out right.
 
 **Derivation.** `build.rs` folds the Conventional-Commit history into a semver, oldest→newest along first parents. Each commit on that line counts once, as the biggest change among the commits it brings in (itself and, for a merge commit, the merged branch): `feat` bumps minor, `fix` bumps patch, and a breaking change (`!` after the type, or a `BREAKING CHANGE:` / `BREAKING-CHANGE:` footer) bumps major and resets the lower fields. Other types (`docs`, `chore`, `refactor`, `perf`, `style`, `ci`, …) don't move the number. This is the Conventional Commits spec's defined mapping; presets that additionally bump `perf` (e.g. semantic-release's Angular) are not followed. The manifests state no version; a build outside a git checkout reports `0.0.0`.
 

@@ -89,7 +89,7 @@ pub async fn handle(ctx: ActionContext, action: Payment, cancel: CancellationTok
         }
         Some(lambda) => {
             // Streaming Poisson: exponential inter-arrivals with mean 1/lambda seconds. We pre-build the Exp
-            // distribution. [DECISION] If lambda <= 0 we treat as one-shot count=0.
+            // distribution. If lambda <= 0 we treat as one-shot count=0.
             if lambda <= 0.0 {
                 warn!(rate = lambda, "Payment: non-positive rate; treating as no-op");
                 return ActionOutcome::Completed;

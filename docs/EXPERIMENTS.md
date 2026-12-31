@@ -1,6 +1,6 @@
 # Maestro — Experiment recipes
 
-Patterns for writing experiment YAML. Audience: anyone designing a new experiment, including future-you. Assumes you've read SPEC §5 (schema) and §7 (action runtime contracts).
+Patterns for writing experiment YAML. Audience: anyone designing a new experiment. Assumes you've read SPEC §5 (schema) and §7 (action runtime contracts).
 
 Recipes are tuned to the project's scale target — ~1000 nodes, ~3500 channels.
 
@@ -358,7 +358,7 @@ Consequence: if you're A/B-testing a single parameter, change only that paramete
 
 ### 8.7 Schema version mismatch
 
-`schema_version` must equal `1`. The version constant is in `crates/maestro-experiment/src/experiment.rs` (search `CURRENT_SCHEMA_VERSION`). Don't change it casually; the field exists to flag breaking changes loudly.
+`schema_version` must equal `1`, the value of `CURRENT_SCHEMA_VERSION` in `crates/maestro-experiment/src/experiment.rs`. The validator rejects any other value, so an experiment written for another schema fails loudly.
 
 ### 8.8 Topology references
 
@@ -380,6 +380,6 @@ The validator runs the rules in SPEC §5.8. Action-target semantic checks (ident
 
 ---
 
-## 10. Where to put new patterns
+## 10. Where experiments live
 
-If you arrive at a pattern that's likely to be reused, add it here rather than letting it live as a one-off `<name>.yaml` — this file is the design vocabulary, not a fixture store; experiments live wherever you point `maestro conduct`. The repo's own end-to-end fixture is [`crates/maestro/tests/fixtures/learned_liquidity/`](../crates/maestro/tests/fixtures/learned_liquidity), run by `cargo test -p maestro -- --ignored`.
+These recipes are patterns, not ready-made experiments. An experiment can live anywhere: `maestro conduct` takes its path. The repo's own end-to-end fixture is [`crates/maestro/tests/fixtures/learned_liquidity/`](../crates/maestro/tests/fixtures/learned_liquidity), run by `cargo test -p maestro -- --ignored`.

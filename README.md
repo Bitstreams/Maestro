@@ -233,6 +233,8 @@ cargo test -p maestro -- --ignored   # end-to-end belief-snapshot test (needs Do
 cargo run --bin maestro -- conduct crates/maestro/tests/fixtures/learned_liquidity/experiment.yaml --dry-run
 ```
 
+Commits follow [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) and branches are merged with `git merge --no-ff`, because the version is computed from the history. See [`docs/CONTRIBUTING.md`](./docs/CONTRIBUTING.md).
+
 Code style: prefer terse, voice-bearing comments over verbose tutorials. Field names describe the value; units live in docstrings or the crate-level "money is msat" convention (the field `htlc_minimum` is msat, not `htlc_minimum_msat`).
 
 ## License

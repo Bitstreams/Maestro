@@ -1,8 +1,8 @@
 # Maestro — Reproducibility
 
-What to archive alongside a result, and how to re-run from the archive. Audience: future-you at defense time, reviewers who ask "can you reproduce that?"
+What to archive alongside a result, and how to re-run from the archive. Audience: anyone who publishes a result from a Maestro run or wants to check one.
 
-A Maestro run is reproducible by construction — but only if you record every input. The cost of recording is small; the cost of not recording is a result you cannot defend.
+A Maestro run is reproducible by construction — but only if you record every input. The cost of recording is small; the cost of not recording is a result no one can reproduce.
 
 ---
 
@@ -173,7 +173,7 @@ Tarball it. `result-bundle-<short-name>.tar.zst` keeps well; Zstandard compresse
 ## 8. When to bundle
 
 - Every run that backs a number in a paper, thesis chapter, or talk.
-- Every run referenced in a discussion with supervisors.
-- Every run you'd be embarrassed to have to re-derive from memory.
+- Every run whose results are shared with others.
+- Every run whose setup would be hard to reconstruct from memory.
 
 For exploratory runs, the timestamp directory under `output/` is enough. Bundles take ~30 seconds to assemble; pay it for results that matter.
